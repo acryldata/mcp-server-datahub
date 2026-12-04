@@ -12,11 +12,18 @@ import pytest
 from datahub.sdk.search_client import compile_filters
 
 from datahub_integrations.mcp import graphql_helpers
-from datahub_integrations.mcp.mcp_server import async_background, get_entities
+from datahub_integrations.mcp.mcp_server import (
+    async_background,
+    get_entities,
+    search_documents,
+    with_datahub_client,
+)
 from datahub_integrations.mcp.search_filter_parser import (
     FILTER_DOCS,
     parse_filter_string,
 )
+from datahub_integrations.mcp.tool_context import ToolContext
+from datahub_integrations.mcp.view_preference import NoView
 
 OKF_SELECTION = (
     "type",
@@ -53,6 +60,7 @@ def _rules(filter_string: str) -> list[list[dict]]:
         ("okf_type", "okfType"),
         ("okf_status", "okfStatus"),
         ("okf_bundle", "okfBundleLocation"),
+        ("okf_bundle_root", "okfBundleRootPath"),
     ],
 )
 def test_okf_alias_maps_to_index_field_case_insensitively(
@@ -140,17 +148,56 @@ def test_negated_okf_status_stable_excludes_documents_without_status(
         "values": ["stable"],
         "negated": True,
     }
-    # Not stable AND (a status is declared OR it is not an OKF document).
+    # An OKF document that declares a status other than stable: documents
+    # without a status (stable by default) and non-OKF documents stay out.
     assert _rules(filter_string) == [
-        [not_stable, {"field": "okfStatus", "condition": "EXISTS", "values": []}],
         [
             not_stable,
+            {"field": "okfStatus", "condition": "EXISTS", "values": []},
+            {"field": "okfConceptId", "condition": "EXISTS", "values": []},
+        ]
+    ]
+
+
+def test_negated_group_with_multi_field_alias() -> None:
+    assert _rules("NOT (okf_id = x OR okf_type = guide)") == [
+        [
+            {
+                "field": f,
+                "condition": "IEQUAL",
+                "values": [v],
+                "negated": True,
+            }
+            for f, v in (
+                ("okfConceptId", "x"),
+                ("okfDeclaredId", "x"),
+                ("okfType", "guide"),
+            )
+        ]
+    ]
+    # NOT (A AND B) = NOT A OR NOT B, with A expanding to two fields.
+    assert _rules("NOT (okf_id = x AND okf_type = guide)") == [
+        [
             {
                 "field": "okfConceptId",
-                "condition": "EXISTS",
-                "values": [],
+                "condition": "IEQUAL",
+                "values": ["x"],
                 "negated": True,
             },
+            {
+                "field": "okfDeclaredId",
+                "condition": "IEQUAL",
+                "values": ["x"],
+                "negated": True,
+            },
+        ],
+        [
+            {
+                "field": "okfType",
+                "condition": "IEQUAL",
+                "values": ["guide"],
+                "negated": True,
+            }
         ],
     ]
 
@@ -214,7 +261,14 @@ def test_type_still_means_entity_type() -> None:
 
 
 def test_filter_docs_describe_okf_aliases() -> None:
-    for alias in ("okf_type", "okf_status", "okf_bundle", "okf_id", "okf_stale_after"):
+    for alias in (
+        "okf_type",
+        "okf_status",
+        "okf_bundle",
+        "okf_bundle_root",
+        "okf_id",
+        "okf_stale_after",
+    ):
         assert alias in FILTER_DOCS
     assert "ENTITY type" in FILTER_DOCS
 
@@ -370,3 +424,65 @@ async def test_get_entities_skips_okf_lookup_for_other_entities(mock_client) -> 
 
     operations = [call.kwargs["operation_name"] for call in mock_gql.call_args_list]
     assert "GetDocumentOkfProperties" not in operations
+
+
+# ---------------------------------------------------------------------------
+# search_documents
+# ---------------------------------------------------------------------------
+
+# Nulls, empty lists and empty objects are real frontmatter values; the
+# response cleanup must not strip them from the parsed frontmatter.
+FRONTMATTER = {
+    "id": "guide:mau",
+    "owner": None,
+    "tags": [],
+    "extra": {"reviewed": {}, "notes": None},
+}
+
+
+def _search_response(key: str) -> dict:
+    return {
+        key: {
+            "start": 0,
+            "count": 1,
+            "total": 1,
+            "searchResults": [
+                {
+                    "entity": {
+                        "urn": "urn:li:document:mau",
+                        "okfProperties": {
+                            "type": "Guide",
+                            "frontmatter": json.dumps(FRONTMATTER),
+                        },
+                    }
+                }
+            ],
+            "facets": [],
+        }
+    }
+
+
+@pytest.mark.anyio
+async def test_keyword_and_hybrid_search_return_the_same_frontmatter(
+    mock_client,
+) -> None:
+    def okf_of(result: dict) -> dict:
+        return result["searchResults"][0]["entity"]["okfProperties"]
+
+    with (
+        with_datahub_client(mock_client, tool_context=ToolContext([NoView()])),
+        patch("datahub_integrations.mcp.graphql_helpers.execute_graphql") as mock_gql,
+    ):
+        mock_gql.return_value = _search_response("searchAcrossEntities")
+        keyword = await async_background(search_documents)(query="mau")
+
+        mock_gql.side_effect = [
+            _search_response("searchAcrossEntities"),
+            _search_response("semanticSearchAcrossEntities"),
+        ]
+        hybrid = await async_background(search_documents)(
+            query="mau", semantic_query="monthly active users"
+        )
+
+    assert okf_of(keyword)["frontmatter"] == FRONTMATTER
+    assert okf_of(hybrid)["frontmatter"] == FRONTMATTER
