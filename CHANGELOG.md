@@ -84,6 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Semantic document search no longer asks OSS servers for `score`, which only
   DataHub Cloud has. On OSS the first query now succeeds, so it no longer falls
   back to a query without the newer fields of semantic-only hits.
+- A new DataHub client no longer inherits the query fallbacks of an earlier,
+  freed client that happened to get the same `id()`. Fallbacks are now tied to
+  the client object and go away with it.
 
 ### Security
 

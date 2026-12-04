@@ -1,5 +1,7 @@
 """Exercise schema capability detection through the real GraphQL helper."""
 
+import gc
+import weakref
 from copy import deepcopy
 from unittest.mock import Mock, PropertyMock
 
@@ -40,7 +42,9 @@ def make_graph(cloud: bool = False) -> Mock:
 @pytest.fixture(autouse=True)
 def isolate_detection(monkeypatch):
     monkeypatch.delenv("DISABLE_NEWER_GMS_FIELD_DETECTION", raising=False)
-    monkeypatch.setattr(graphql_helpers, "_newer_gms_fields_support_cache", {})
+    monkeypatch.setattr(
+        graphql_helpers, "_newer_gms_fallback_queries", weakref.WeakKeyDictionary()
+    )
 
 
 @pytest.mark.parametrize("cloud", [False, True])
@@ -233,7 +237,7 @@ def test_semantic_document_search_is_valid_on_core_first_try():
     )
 
     graph.execute_graphql.assert_called_once()
-    assert graphql_helpers._newer_gms_fields_support_cache == {}
+    assert len(graphql_helpers._newer_gms_fallback_queries) == 0
 
 
 def test_semantic_document_search_requests_score_on_cloud():
@@ -246,3 +250,32 @@ def test_semantic_document_search_requests_score_on_cloud():
     )
 
     assert _selects_score(graph.execute_graphql.call_args.kwargs["query"])
+
+
+def test_fallback_is_not_shared_by_graphs_with_the_same_id(monkeypatch):
+    """CPython reuses a freed object's id(); a new graph must not inherit the
+    old graph's fallbacks. Force the collision by making every id() equal."""
+    monkeypatch.setattr(graphql_helpers, "id", lambda _obj: 1, raising=False)
+    old_graph = make_graph()
+    old_graph.execute_graphql.side_effect = [RuntimeError("ValidationError"), {}]
+    graphql_helpers.execute_graphql(old_graph, query=QUERY)
+
+    new_graph = make_graph()
+    new_graph.execute_graphql.return_value = {}
+    graphql_helpers.execute_graphql(new_graph, query=QUERY)
+
+    new_graph.execute_graphql.assert_called_once()
+    assert "... on Document" in active_query(
+        new_graph.execute_graphql.call_args.kwargs["query"]
+    )
+
+
+def test_fallbacks_are_dropped_with_their_graph():
+    graph = make_graph()
+    graphql_helpers._record_newer_gms_fallback(graph, QUERY)
+    assert not graphql_helpers._newer_gms_fields_supported(graph, QUERY)
+
+    del graph
+    gc.collect()
+
+    assert len(graphql_helpers._newer_gms_fallback_queries) == 0
