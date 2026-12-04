@@ -486,3 +486,7 @@ async def test_keyword_and_hybrid_search_return_the_same_frontmatter(
 
     assert okf_of(keyword)["frontmatter"] == FRONTMATTER
     assert okf_of(hybrid)["frontmatter"] == FRONTMATTER
+
+
+def test_double_negation_cancels_out() -> None:
+    assert _rules("NOT NOT okf_type = guide") == _rules("okf_type = guide")
