@@ -210,6 +210,7 @@ def _hybrid_search_documents(
             filter=filter,
             num_results=fetch_count,
             offset=0,  # Always fetch from beginning for consistent merge
+            shape_okf=False,
         )
 
     def run_semantic_search() -> Optional[Dict[str, Any]]:
@@ -220,6 +221,7 @@ def _hybrid_search_documents(
                 filter=filter,
                 num_results=fetch_count,
                 offset=0,
+                shape_okf=False,
             )
         except Exception as e:
             # Semantic search may not be available on older DataHub deployments
@@ -262,8 +264,11 @@ def _hybrid_search_documents(
             MAX_HYBRID_FETCH_RESULTS,
         )
 
-    # Clean the merged response
-    return graphql_helpers.clean_gql_response(merged)
+    # Clean the merged response, then shape frontmatter: parsing it any earlier
+    # would let this cleanup strip nulls and empty values inside it.
+    return graphql_helpers.cap_okf_frontmatter(
+        graphql_helpers.clean_gql_response(merged)
+    )
 
 
 @read_only
@@ -282,6 +287,30 @@ def search_documents(
 
     Returns document metadata WITHOUT content to keep responses concise.
     Use get_entities() with a document URN to retrieve full content when needed.
+
+    OKF DOCUMENTS:
+    Documents ingested with OKF (Open Knowledge Format) frontmatter carry an
+    okfProperties object: type, status, conceptId, declaredId, description,
+    staleAfter (epoch ms), bundle {location, rootPath, okfVersion} and the parsed
+    frontmatter (left out, with frontmatterOmitted saying so, when it is large).
+    Other documents have no okfProperties.
+    - Filter on them with okf_type, okf_status, okf_bundle, okf_bundle_root and
+      okf_id (all case-insensitive), e.g.
+      filter="okf_type = guide AND okf_status = stable".
+    - okf_id matches the concept id (bundle-relative path without .md, e.g.
+      guides/mau) or the frontmatter id (e.g. guide:mau). Ids are scoped to a
+      bundle, and one repository can hold several bundles: pin one with both
+      okf_bundle (repository URL) and okf_bundle_root (root path in it, `.` for
+      the repository root), e.g. filter="okf_id = guides/mau AND
+      okf_bundle = 'https://github.com/org/repo' AND okf_bundle_root = context".
+    - A document with no status is stable (the OKF default), so
+      okf_status = stable also matches OKF documents that declare no status;
+      their okfProperties have no status field.
+    - okf_stale_after takes epoch-ms comparisons: okf_stale_after < 1767225600000.
+      okf_stale_after IS NULL does not mean "never stale": it also matches
+      documents whose stale_after value could not be read.
+    - The query also finds documents by OKF id: query="guide:mau" (on servers
+      with Search V3, which indexes OKF ids).
 
     HYBRID SEARCH (recommended for natural language queries):
     When both query and semantic_query are provided, runs keyword and semantic
@@ -337,6 +366,8 @@ def search_documents(
 
       SUPPORTED FILTER FIELDS:
       - subtype (or entity_subtype): Runbook, FAQ, Tutorial, Reference, etc.
+      - okf_type, okf_status, okf_bundle, okf_bundle_root, okf_id, okf_stale_after:
+        OKF fields (above)
       - platform: notion, confluence, datahub, etc.
       - domain: full URN required, e.g. urn:li:domain:engineering
       - tag: full URN required, e.g. urn:li:tag:critical
@@ -345,6 +376,10 @@ def search_documents(
 
       Values containing special characters (spaces, =, parentheses) must be quoted:
         tag = "urn:li:tag:my tag"
+
+      `type` (like entity_type) filters on the ENTITY type, which is always
+      document here, so `type = guide` matches nothing. Filter on a document's
+      own type with subtype or okf_type.
 
     PAGINATION:
     - num_results: Number of results per page (max: 50)
@@ -374,6 +409,9 @@ def search_documents(
 
     5. Find all runbooks from Notion or Confluence:
        search_documents(filter="subtype = Runbook AND platform IN (notion, confluence)")
+
+    6. Find stable OKF guides:
+       search_documents(filter="okf_type = guide AND okf_status = stable")
     """
     with PerfTimer() as timer:
         # If semantic_query is provided, run hybrid search
@@ -418,8 +456,12 @@ def _search_documents_impl(
     num_results: int = 10,
     offset: int = 0,
     max_num_results: int = 50,
+    shape_okf: bool = True,
 ) -> dict:
     """Internal implementation for document search with keyword or semantic strategy.
+
+    ``shape_okf=False`` leaves OKF frontmatter as the raw JSON string, for callers
+    that clean the response again (see :func:`cap_okf_frontmatter`).
 
     ``max_num_results`` caps ``num_results`` before the request is issued. The
     public :func:`search_documents` tool passes the default (50) to honor its
@@ -482,7 +524,8 @@ def _search_documents_impl(
         response.pop("searchResults", None)
         response.pop("count", None)
 
-    return graphql_helpers.clean_gql_response(response)
+    cleaned = graphql_helpers.clean_gql_response(response)
+    return graphql_helpers.cap_okf_frontmatter(cleaned) if shape_okf else cleaned
 
 
 @read_only

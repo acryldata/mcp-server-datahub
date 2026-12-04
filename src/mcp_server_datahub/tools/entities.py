@@ -17,6 +17,7 @@ entity_details_fragment_gql = (
 query_entity_gql = (graphql_helpers.GQL_DIR / "query_entity.gql").read_text()
 assertion_entity_gql = (graphql_helpers.GQL_DIR / "assertion_entity.gql").read_text()
 related_documents_gql = (graphql_helpers.GQL_DIR / "related_documents.gql").read_text()
+document_okf_gql = (graphql_helpers.GQL_DIR / "document_okf.gql").read_text()
 
 
 @read_only
@@ -33,6 +34,10 @@ def get_entities(urns: StrListOrStr) -> List[dict] | dict:
     For an assertion, `info` holds its definition and `runEvents` its last 10 completed
     runs with observed values (actualAggValue, rowCount, nativeResults, error, severity)
     and failed/errored counts.
+
+    A document with OKF (Open Knowledge Format) frontmatter returns `okfProperties`:
+    type, status, conceptId, declaredId, description, staleAfter (epoch ms), bundle
+    and the parsed frontmatter (left out, with `frontmatterOmitted`, when large).
 
     A data contract URN returns its `status` and its member assertions, each with its
     latest completed run. Judge a contract the way the DataHub contract tab does, in
@@ -121,6 +126,19 @@ def get_entities(urns: StrListOrStr) -> List[dict] | dict:
                     f"Entity {urn} exists but no data could be retrieved. "
                     f"This can happen if the entity has no aspects ingested yet, or if there's a permissions issue."
                 )
+
+            if urn.startswith("urn:li:document:"):
+                try:
+                    okf_result = graphql_helpers.execute_graphql(
+                        client._graph,
+                        query=document_okf_gql,
+                        variables=variables,
+                        operation_name="GetDocumentOkfProperties",
+                    )["entity"]
+                    if okf_result and okf_result.get("okfProperties"):
+                        result["okfProperties"] = okf_result["okfProperties"]
+                except Exception as e:
+                    logger.debug(f"Could not fetch OKF properties for {urn}: {e}")
 
             # Fetch related documents for supported entity types
             try:
