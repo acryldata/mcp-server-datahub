@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as in OKF, so `okf_status = stable` also matches OKF documents without one. The tool descriptions explain
   them, searching by OKF id (`query="guide:mau"`), and that `type` filters on
   the entity type, not on a document's type.
+- Filter alias `okf.<key>` matches any other top-level OKF frontmatter key, for
+  example `okf.domain = finance`, case-insensitively. `okf.domain` and
+  `okf.x-domain` both match the key written either way; `IS [NOT] NULL` checks
+  whether a document declares the key. Needs a DataHub server that indexes OKF
+  extensions (`okfExtensions`); older servers match nothing.
 - `get_entities` returns assertion run values and more definitions. Each run in
   `runEvents` carries `rowCount`, `missingCount`, `unexpectedCount`, `error` (with
   its `properties`, where OSS servers put the message) and `severity`, and the

@@ -260,6 +260,92 @@ def test_type_still_means_entity_type() -> None:
     assert entity_types == ["DOCUMENT"]
 
 
+@pytest.mark.parametrize("field", ["okf.domain", "okf.x-domain", "OKF.X-domain"])
+def test_okf_extension_matches_both_key_spellings(field: str) -> None:
+    assert _rules(f"{field} = finance") == [
+        [
+            {
+                "field": "okfExtensions",
+                "condition": "IEQUAL",
+                "values": ["domain=finance", "x-domain=finance"],
+            }
+        ]
+    ]
+
+
+def test_okf_extension_in_list_and_nested_key() -> None:
+    assert _rules('okf.audience IN (analysts, "analysts, engineers")') == [
+        [
+            {
+                "field": "okfExtensions",
+                "condition": "IEQUAL",
+                "values": [
+                    "audience=analysts",
+                    "x-audience=analysts",
+                    "audience=analysts, engineers",
+                    "x-audience=analysts, engineers",
+                ],
+            }
+        ]
+    ]
+    assert _rules("okf.x-team.lead = alice") == [
+        [
+            {
+                "field": "okfExtensions",
+                "condition": "IEQUAL",
+                "values": ["team.lead=alice", "x-team.lead=alice"],
+            }
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
+    "filter_string", ["okf.domain != finance", "NOT okf.domain = finance"]
+)
+def test_negated_okf_extension(filter_string: str) -> None:
+    assert _rules(filter_string) == [
+        [
+            {
+                "field": "okfExtensions",
+                "condition": "IEQUAL",
+                "values": ["domain=finance", "x-domain=finance"],
+                "negated": True,
+            }
+        ]
+    ]
+
+
+def test_okf_extension_null_checks_use_the_key_prefix() -> None:
+    declared = {
+        "field": "okfExtensions",
+        "condition": "START_WITH",
+        "values": ["domain=", "x-domain="],
+    }
+    assert _rules("okf.domain IS NOT NULL") == [[declared]]
+    assert _rules("okf.x-domain IS NULL") == [[{**declared, "negated": True}]]
+
+
+def test_okf_extension_combines_with_other_okf_fields() -> None:
+    assert _rules("okf.domain = finance AND okf_type = guide") == [
+        [
+            {
+                "field": "okfExtensions",
+                "condition": "IEQUAL",
+                "values": ["domain=finance", "x-domain=finance"],
+            },
+            {"field": "okfType", "condition": "IEQUAL", "values": ["guide"]},
+        ]
+    ]
+
+
+@pytest.mark.parametrize(
+    "filter_string", ["okf.priority > 2", "okf. = x", "okf.x- = x"]
+)
+def test_okf_extension_rejects_unsupported_forms(filter_string: str) -> None:
+    with pytest.raises(ValueError):
+        parse_filter_string(filter_string)
+
+
 def test_filter_docs_describe_okf_aliases() -> None:
     for alias in (
         "okf_type",
@@ -270,6 +356,7 @@ def test_filter_docs_describe_okf_aliases() -> None:
         "okf_stale_after",
     ):
         assert alias in FILTER_DOCS
+    assert "okf.<key>" in FILTER_DOCS
     assert "ENTITY type" in FILTER_DOCS
 
 
