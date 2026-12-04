@@ -1,0 +1,317 @@
+"""OKF document fields and filters in the agent tools.
+
+Documents ingested with OKF frontmatter carry an okfProperties aspect. Agents
+should see it on search results and get_entities, and filter on it with the
+okf_* aliases, which match case-insensitively.
+"""
+
+import json
+from unittest.mock import Mock, patch
+
+import pytest
+from datahub.sdk.search_client import compile_filters
+
+from datahub_integrations.mcp import graphql_helpers
+from datahub_integrations.mcp.mcp_server import async_background, get_entities
+from datahub_integrations.mcp.search_filter_parser import (
+    FILTER_DOCS,
+    parse_filter_string,
+)
+
+OKF_SELECTION = (
+    "type",
+    "status",
+    "conceptId",
+    "declaredId",
+    "description",
+    "staleAfter",
+    "location",
+    "rootPath",
+    "okfVersion",
+    "frontmatter",
+)
+
+
+def _rules(filter_string: str) -> list[list[dict]]:
+    """Compile a filter string into its OR-of-AND rules, minus the soft-delete rule."""
+    _, or_filters = compile_filters(parse_filter_string(filter_string))
+    assert or_filters is not None
+    return [
+        [rule for rule in clause["and"] if rule["field"] != "removed"]
+        for clause in or_filters
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Filter aliases
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "alias, index_field",
+    [
+        ("okf_type", "okfType"),
+        ("okf_status", "okfStatus"),
+        ("okf_bundle", "okfBundleLocation"),
+    ],
+)
+def test_okf_alias_maps_to_index_field_case_insensitively(
+    alias: str, index_field: str
+) -> None:
+    assert _rules(f"{alias} = Guide") == [
+        [{"field": index_field, "condition": "IEQUAL", "values": ["Guide"]}]
+    ]
+
+
+def test_okf_alias_names_are_case_insensitive() -> None:
+    assert _rules("OKF_Status = draft") == _rules("okf_status = draft")
+
+
+def test_okf_id_matches_concept_id_or_declared_id() -> None:
+    assert _rules("okf_id = guide:mau") == [
+        [{"field": "okfConceptId", "condition": "IEQUAL", "values": ["guide:mau"]}],
+        [{"field": "okfDeclaredId", "condition": "IEQUAL", "values": ["guide:mau"]}],
+    ]
+
+
+def test_okf_in_list_keeps_all_values() -> None:
+    assert _rules("okf_status IN (draft, stable)") == [
+        [{"field": "okfStatus", "condition": "IEQUAL", "values": ["draft", "stable"]}]
+    ]
+
+
+@pytest.mark.parametrize("filter_string", ["okf_id != x", "NOT okf_id = x"])
+def test_negated_okf_id_excludes_both_fields(filter_string: str) -> None:
+    assert _rules(filter_string) == [
+        [
+            {
+                "field": "okfConceptId",
+                "condition": "IEQUAL",
+                "values": ["x"],
+                "negated": True,
+            },
+            {
+                "field": "okfDeclaredId",
+                "condition": "IEQUAL",
+                "values": ["x"],
+                "negated": True,
+            },
+        ]
+    ]
+
+
+def test_okf_alias_combines_with_other_filters() -> None:
+    assert _rules("okf_type = guide AND okf_status = stable AND platform = github") == [
+        [
+            {"field": "okfType", "condition": "IEQUAL", "values": ["guide"]},
+            {"field": "okfStatus", "condition": "IEQUAL", "values": ["stable"]},
+            {
+                "field": "platform.keyword",
+                "condition": "EQUAL",
+                "values": ["urn:li:dataPlatform:github"],
+            },
+        ]
+    ]
+
+
+def test_okf_id_exists_checks() -> None:
+    assert _rules("okf_id IS NOT NULL") == [
+        [{"field": "okfConceptId", "condition": "EXISTS", "values": []}],
+        [{"field": "okfDeclaredId", "condition": "EXISTS", "values": []}],
+    ]
+    assert _rules("okf_id IS NULL") == [
+        [
+            {
+                "field": "okfConceptId",
+                "condition": "EXISTS",
+                "values": [],
+                "negated": True,
+            },
+            {
+                "field": "okfDeclaredId",
+                "condition": "EXISTS",
+                "values": [],
+                "negated": True,
+            },
+        ]
+    ]
+
+
+def test_okf_stale_after_supports_comparisons_and_null_checks() -> None:
+    assert _rules("okf_stale_after < 1767225600000") == [
+        [
+            {
+                "field": "okfStaleAfter",
+                "condition": "LESS_THAN",
+                "values": ["1767225600000"],
+            }
+        ]
+    ]
+    assert _rules("okf_stale_after IS NOT NULL") == [
+        [{"field": "okfStaleAfter", "condition": "EXISTS", "values": []}]
+    ]
+
+
+def test_type_still_means_entity_type() -> None:
+    """`type = guide` is an entity-type filter; the docs steer agents to okf_type."""
+    entity_types, _ = compile_filters(parse_filter_string("type = document"))
+    assert entity_types == ["DOCUMENT"]
+
+
+def test_filter_docs_describe_okf_aliases() -> None:
+    for alias in ("okf_type", "okf_status", "okf_bundle", "okf_id", "okf_stale_after"):
+        assert alias in FILTER_DOCS
+    assert "ENTITY type" in FILTER_DOCS
+
+
+# ---------------------------------------------------------------------------
+# GraphQL selections
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "gql_file",
+    ["document_search.gql", "document_semantic_search.gql", "document_okf.gql"],
+)
+def test_gql_selects_okf_properties(gql_file: str) -> None:
+    lines = (graphql_helpers.GQL_DIR / gql_file).read_text().splitlines()
+    first = next(i for i, line in enumerate(lines) if "okfProperties {" in line)
+    block, depth = [], 0
+    for line in lines[first:]:
+        block.append(line)
+        depth += line.count("{") - line.count("}")
+        if depth == 0:
+            break
+    assert {line.split()[0] for line in block} >= set(OKF_SELECTION)
+    # okfProperties arrived after Document: every line of it is tagged so a
+    # server without it falls back to the query without it instead of failing.
+    assert all("#[NEWER_GMS]" in line for line in block)
+
+
+def test_entity_details_does_not_select_okf_properties() -> None:
+    """GetEntity must not depend on okfProperties: its fallback drops all Document arms."""
+    src = (graphql_helpers.GQL_DIR / "entity_details.gql").read_text()
+    assert "okfProperties" not in src
+
+
+# ---------------------------------------------------------------------------
+# Frontmatter shaping
+# ---------------------------------------------------------------------------
+
+
+def test_small_frontmatter_is_returned_as_an_object() -> None:
+    response = {
+        "entity": {
+            "okfProperties": {
+                "type": "Guide",
+                "frontmatter": json.dumps({"id": "guide:mau", "type": "Guide"}),
+            }
+        }
+    }
+    graphql_helpers.cap_okf_frontmatter(response)
+    assert response["entity"]["okfProperties"]["frontmatter"] == {
+        "id": "guide:mau",
+        "type": "Guide",
+    }
+    # Idempotent: a second pass leaves the object alone.
+    graphql_helpers.cap_okf_frontmatter(response)
+    assert response["entity"]["okfProperties"]["frontmatter"]["id"] == "guide:mau"
+
+
+def test_large_frontmatter_is_omitted_with_a_note() -> None:
+    big = json.dumps({"notes": "x" * (graphql_helpers.OKF_FRONTMATTER_CHAR_LIMIT + 1)})
+    okf = {"type": "Guide", "frontmatter": big}
+    graphql_helpers.cap_okf_frontmatter(
+        {"searchResults": [{"entity": {"okfProperties": okf}}]}
+    )
+    assert "frontmatter" not in okf
+    assert okf["type"] == "Guide"
+    assert str(len(big)) in okf["frontmatterOmitted"]
+
+
+def test_non_okf_document_gets_no_okf_fields() -> None:
+    cleaned = graphql_helpers.clean_get_entities_response(
+        {"urn": "urn:li:document:plain", "okfProperties": None}
+    )
+    assert "okfProperties" not in cleaned
+
+
+# ---------------------------------------------------------------------------
+# get_entities
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def mock_client():
+    client = Mock()
+    client._graph = Mock()
+    client._graph.exists.return_value = True
+    return client
+
+
+@pytest.mark.anyio
+async def test_get_entities_adds_okf_properties_for_documents(mock_client) -> None:
+    urn = "urn:li:document:mau"
+    okf = {
+        "type": "Guide",
+        "conceptId": "guides/mau",
+        "declaredId": "guide:mau",
+        "bundle": {"location": "https://github.com/example-org/analytics"},
+        "frontmatter": json.dumps({"id": "guide:mau"}),
+    }
+    with (
+        patch(
+            "datahub_integrations.mcp.graphql_helpers.get_datahub_client",
+            return_value=mock_client,
+        ),
+        patch("datahub_integrations.mcp.graphql_helpers.execute_graphql") as mock_gql,
+    ):
+        mock_gql.side_effect = [
+            {"entity": {"urn": urn, "type": "DOCUMENT"}},
+            {"entity": {"urn": urn, "okfProperties": okf}},
+            {"entity": {}},
+        ]
+        result = await async_background(get_entities)(urn)
+
+    operations = [call.kwargs["operation_name"] for call in mock_gql.call_args_list]
+    assert operations[:2] == ["GetEntity", "GetDocumentOkfProperties"]
+    assert result["okfProperties"]["conceptId"] == "guides/mau"
+    assert result["okfProperties"]["frontmatter"] == {"id": "guide:mau"}
+
+
+@pytest.mark.anyio
+async def test_get_entities_survives_okf_lookup_failure(mock_client) -> None:
+    urn = "urn:li:document:plain"
+    with (
+        patch(
+            "datahub_integrations.mcp.graphql_helpers.get_datahub_client",
+            return_value=mock_client,
+        ),
+        patch("datahub_integrations.mcp.graphql_helpers.execute_graphql") as mock_gql,
+    ):
+        mock_gql.side_effect = [
+            {"entity": {"urn": urn, "type": "DOCUMENT"}},
+            RuntimeError("boom"),
+            {"entity": {}},
+        ]
+        result = await async_background(get_entities)(urn)
+
+    assert result["urn"] == urn
+    assert "okfProperties" not in result
+
+
+@pytest.mark.anyio
+async def test_get_entities_skips_okf_lookup_for_other_entities(mock_client) -> None:
+    urn = "urn:li:dataset:(urn:li:dataPlatform:snowflake,db.t,PROD)"
+    with (
+        patch(
+            "datahub_integrations.mcp.graphql_helpers.get_datahub_client",
+            return_value=mock_client,
+        ),
+        patch("datahub_integrations.mcp.graphql_helpers.execute_graphql") as mock_gql,
+    ):
+        mock_gql.side_effect = [{"entity": {"urn": urn}}, {"entity": {}}]
+        await async_background(get_entities)(urn)
+
+    operations = [call.kwargs["operation_name"] for call in mock_gql.call_args_list]
+    assert "GetDocumentOkfProperties" not in operations

@@ -1,0 +1,25 @@
+# OKF metadata of a Document, for get_entities. OKF arrived after Document, so it
+# lives in its own document: on a server without it, the #[NEWER_GMS] fallback
+# drops only these lines here instead of every Document arm of GetEntity.
+query GetDocumentOkfProperties($urn: String!) {
+    entity(urn: $urn) {
+        urn
+        ... on Document {
+            urn
+            okfProperties {                                     #[NEWER_GMS]
+                type                                            #[NEWER_GMS]
+                status                                          #[NEWER_GMS]
+                conceptId                                       #[NEWER_GMS]
+                declaredId                                      #[NEWER_GMS]
+                description                                     #[NEWER_GMS]
+                staleAfter                                      #[NEWER_GMS]
+                bundle {                                        #[NEWER_GMS]
+                    location                                    #[NEWER_GMS]
+                    rootPath                                    #[NEWER_GMS]
+                    okfVersion                                  #[NEWER_GMS]
+                }                                               #[NEWER_GMS]
+                frontmatter                                     #[NEWER_GMS]
+            }                                                   #[NEWER_GMS]
+        }
+    }
+}

@@ -10,6 +10,7 @@ Provides the common infrastructure that all MCP tools depend on:
 import contextlib
 import contextvars
 import html
+import json
 import os
 import pathlib
 import re
@@ -52,6 +53,9 @@ FIELD_DESCRIPTION_LENGTH_HARD_LIMIT = int(
 # Max length for SQL query statements and view definitions in tool responses.
 QUERY_LENGTH_HARD_LIMIT = int(os.getenv("QUERY_LENGTH_LIMIT", "5000"))
 DOCUMENT_CONTENT_CHAR_LIMIT = int(os.getenv("DOCUMENT_CONTENT_CHAR_LIMIT", "8000"))
+# Max size of an OKF document's frontmatter (as JSON) in tool responses. Above it the
+# frontmatter is left out and the typed okfProperties fields remain.
+OKF_FRONTMATTER_CHAR_LIMIT = int(os.getenv("OKF_FRONTMATTER_CHAR_LIMIT", "4000"))
 
 # Maximum token count for tool responses to prevent context window issues
 # As per telemetry tool result length goes upto
@@ -1053,6 +1057,39 @@ def _clean_schema_fields(
         yield field_dict
 
 
+def cap_okf_frontmatter(response: Any) -> Any:
+    """Shape ``okfProperties.frontmatter`` for agents, in place.
+
+    GraphQL returns the frontmatter as a JSON string. Under
+    OKF_FRONTMATTER_CHAR_LIMIT it is returned as an object; above it, it is
+    dropped and ``frontmatterOmitted`` says why, since cutting JSON short would
+    leave it unparseable. Already-shaped responses are left as they are.
+    """
+    if isinstance(response, list):
+        for item in response:
+            cap_okf_frontmatter(item)
+    elif isinstance(response, dict):
+        for key, value in response.items():
+            if key == "okfProperties" and isinstance(value, dict):
+                frontmatter = value.get("frontmatter")
+                if isinstance(frontmatter, str):
+                    if len(frontmatter) > OKF_FRONTMATTER_CHAR_LIMIT:
+                        del value["frontmatter"]
+                        value["frontmatterOmitted"] = (
+                            f"Frontmatter is {len(frontmatter)} characters, over the "
+                            f"{OKF_FRONTMATTER_CHAR_LIMIT}-character limit. The fields "
+                            f"above hold its main OKF keys."
+                        )
+                    else:
+                        try:
+                            value["frontmatter"] = json.loads(frontmatter)
+                        except ValueError:
+                            pass
+            else:
+                cap_okf_frontmatter(value)
+    return response
+
+
 def clean_get_entities_response(
     raw_response: dict,
     *,
@@ -1101,6 +1138,7 @@ def clean_get_entities_response(
         Cleaned entity dict optimized for LLM consumption
     """
     response = clean_gql_response(raw_response)
+    cap_okf_frontmatter(response)
 
     if response and (schema_metadata := response.get("schemaMetadata")):
         # Remove empty platformSchema to reduce response clutter

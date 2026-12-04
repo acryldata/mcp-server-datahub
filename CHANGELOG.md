@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Document tools return OKF metadata. `search_documents` results and `get_entities`
+  on a document include `okfProperties` (type, status, conceptId, declaredId,
+  description, staleAfter, bundle and the parsed frontmatter) for documents with
+  OKF frontmatter. Frontmatter above `OKF_FRONTMATTER_CHAR_LIMIT` (4000
+  characters) is left out, with `frontmatterOmitted` saying so. Needs DataHub
+  1.10+; older servers fall back to the queries without it.
+- Filter aliases `okf_type`, `okf_status`, `okf_bundle` (bundle location) and
+  `okf_id` (concept id or declared id) match OKF documents case-insensitively;
+  `okf_stale_after` takes comparisons and IS NULL. The tool descriptions explain
+  them, searching by OKF id (`query="guide:mau"`), and that `type` filters on
+  the entity type, not on a document's type.
 - `get_entities` returns assertion run values and more definitions. Each run in
   `runEvents` carries `rowCount`, `missingCount`, `unexpectedCount`, `error` (with
   its `properties`, where OSS servers put the message) and `severity`, and the
