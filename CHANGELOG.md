@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.10+; older servers fall back to the queries without it.
 - Filter aliases `okf_type`, `okf_status`, `okf_bundle` (bundle location) and
   `okf_id` (concept id or declared id) match OKF documents case-insensitively;
-  `okf_stale_after` takes comparisons and IS NULL. The tool descriptions explain
+  `okf_stale_after` takes comparisons and IS NULL. A missing status is stable,
+  as in OKF, so `okf_status = stable` also matches OKF documents without one. The tool descriptions explain
   them, searching by OKF id (`query="guide:mau"`), and that `type` filters on
   the entity type, not on a document's type.
 - `get_entities` returns assertion run values and more definitions. Each run in

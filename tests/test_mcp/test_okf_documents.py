@@ -75,8 +75,14 @@ def test_okf_id_matches_concept_id_or_declared_id() -> None:
 
 
 def test_okf_in_list_keeps_all_values() -> None:
-    assert _rules("okf_status IN (draft, stable)") == [
-        [{"field": "okfStatus", "condition": "IEQUAL", "values": ["draft", "stable"]}]
+    assert _rules("okf_status IN (draft, deprecated)") == [
+        [
+            {
+                "field": "okfStatus",
+                "condition": "IEQUAL",
+                "values": ["draft", "deprecated"],
+            }
+        ]
     ]
 
 
@@ -100,11 +106,60 @@ def test_negated_okf_id_excludes_both_fields(filter_string: str) -> None:
     ]
 
 
+_NO_STATUS = [
+    {"field": "okfStatus", "condition": "EXISTS", "values": [], "negated": True},
+    {"field": "okfConceptId", "condition": "EXISTS", "values": []},
+]
+
+
+def test_okf_status_stable_also_matches_okf_documents_without_status() -> None:
+    # OKF treats a missing status as stable; requiring okfConceptId keeps
+    # non-OKF documents out.
+    assert _rules("okf_status = Stable") == [
+        [{"field": "okfStatus", "condition": "IEQUAL", "values": ["Stable"]}],
+        _NO_STATUS,
+    ]
+    assert _rules("okf_status IN (draft, stable)") == [
+        [{"field": "okfStatus", "condition": "IEQUAL", "values": ["draft", "stable"]}],
+        _NO_STATUS,
+    ]
+    assert _rules("okf_status = draft") == [
+        [{"field": "okfStatus", "condition": "IEQUAL", "values": ["draft"]}]
+    ]
+
+
+@pytest.mark.parametrize(
+    "filter_string", ["okf_status != stable", "NOT okf_status = stable"]
+)
+def test_negated_okf_status_stable_excludes_documents_without_status(
+    filter_string: str,
+) -> None:
+    not_stable = {
+        "field": "okfStatus",
+        "condition": "IEQUAL",
+        "values": ["stable"],
+        "negated": True,
+    }
+    # Not stable AND (a status is declared OR it is not an OKF document).
+    assert _rules(filter_string) == [
+        [not_stable, {"field": "okfStatus", "condition": "EXISTS", "values": []}],
+        [
+            not_stable,
+            {
+                "field": "okfConceptId",
+                "condition": "EXISTS",
+                "values": [],
+                "negated": True,
+            },
+        ],
+    ]
+
+
 def test_okf_alias_combines_with_other_filters() -> None:
-    assert _rules("okf_type = guide AND okf_status = stable AND platform = github") == [
+    assert _rules("okf_type = guide AND okf_status = draft AND platform = github") == [
         [
             {"field": "okfType", "condition": "IEQUAL", "values": ["guide"]},
-            {"field": "okfStatus", "condition": "IEQUAL", "values": ["stable"]},
+            {"field": "okfStatus", "condition": "IEQUAL", "values": ["draft"]},
             {
                 "field": "platform.keyword",
                 "condition": "EQUAL",
