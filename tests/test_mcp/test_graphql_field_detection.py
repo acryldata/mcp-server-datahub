@@ -201,3 +201,48 @@ def test_explicit_opt_out_is_honored_without_caching(monkeypatch, cloud):
     assert "... on Document" in active_query(
         graph.execute_graphql.call_args.kwargs["query"]
     )
+
+
+def _selects_score(query: str) -> bool:
+    return any(
+        line.split()[:1] == ["score"] for line in active_query(query).splitlines()
+    )
+
+
+def test_semantic_document_search_is_valid_on_core_first_try():
+    """Core has no SearchResult.score: asking for it forces a fallback that drops
+    every other tagged field from semantic-only hits."""
+    graph = make_graph(cloud=False)
+
+    def execute(query, **_):
+        if _selects_score(query):
+            raise Exception(
+                "Validation error (FieldUndefined@[semanticSearchAcrossEntities/"
+                "searchResults/score]) : Field 'score' in type 'SearchResult' is undefined"
+            )
+        return {"semanticSearchAcrossEntities": {"searchResults": []}}
+
+    graph.execute_graphql.side_effect = execute
+    query = (graphql_helpers.GQL_DIR / "document_semantic_search.gql").read_text()
+
+    graphql_helpers.execute_graphql(
+        graph,
+        query=query,
+        operation_name="documentSemanticSearch",
+        variables={"query": "runbook", "count": 5},
+    )
+
+    graph.execute_graphql.assert_called_once()
+    assert graphql_helpers._newer_gms_fields_support_cache == {}
+
+
+def test_semantic_document_search_requests_score_on_cloud():
+    graph = make_graph(cloud=True)
+    graph.execute_graphql.return_value = {"semanticSearchAcrossEntities": {}}
+    query = (graphql_helpers.GQL_DIR / "document_semantic_search.gql").read_text()
+
+    graphql_helpers.execute_graphql(
+        graph, query=query, operation_name="documentSemanticSearch"
+    )
+
+    assert _selects_score(graph.execute_graphql.call_args.kwargs["query"])

@@ -40,6 +40,9 @@ DOCUMENTS = {
     "assertion_entity.gql": ("v1.0.0", "v1.8.0"),
     # QueryProperties.customProperties arrived in v1.1.0 and is not tagged.
     "query_entity.gql": ("v1.3.0", "v1.3.0"),
+    # SearchResult.score is Cloud-only, so it is tagged #[CLOUD]: OSS servers must
+    # get a valid query on the first try, not lose tagged fields to the fallback.
+    "document_semantic_search.gql": ("v1.4.0", "v1.4.0"),
 }
 
 
