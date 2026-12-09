@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass
 from typing import List, Optional
 
-from datahub.metadata.schema_classes import DomainPropertiesClass
+from datahub.metadata.schema_classes import DomainPropertiesClass, StatusClass
 from datahub.sdk.main_client import DataHubClient
 
 from ..arg_validation import StrList
@@ -265,6 +265,9 @@ class _DomainPlacement:
     name: Optional[str]
     # The direct parent; None for a top-level domain.
     parent: Optional[str]
+    # Soft-deleted: the aspects remain but DataHub hides the domain. Callers
+    # treat it as missing, and create_domain never reuses its id.
+    deleted: bool = False
 
 
 def _require_domain_urn(value: Optional[str], param: str) -> str:
@@ -285,12 +288,26 @@ def _optional_domain_urn(value: Optional[str], param: str) -> Optional[str]:
     return _require_domain_urn(value, param)
 
 
+def is_soft_deleted(client: DataHubClient, urn: str) -> bool:
+    """Whether the entity's status aspect marks it removed.
+
+    A soft-deleted entity keeps its other aspects, so reading them alone makes it
+    look live.
+    """
+    try:
+        status = client._graph.get_aspect(urn, StatusClass)
+    except Exception as e:
+        raise RuntimeError(f"Failed to read the status of {urn}: {str(e)}") from e
+    return bool(status is not None and status.removed)
+
+
 def _domain_placement(client: DataHubClient, urn: str) -> Optional[_DomainPlacement]:
     """The domain's name and direct parent, or None when no domain has this URN.
 
     Read from the domainProperties aspect rather than GraphQL parentDomains, which
     leaves out parents the caller cannot view and so can report a nested domain
-    as top-level or under its grandparent.
+    as top-level or under its grandparent. A soft-deleted domain comes back with
+    deleted=True.
     """
     try:
         properties = client._graph.get_aspect(urn, DomainPropertiesClass)
@@ -302,7 +319,24 @@ def _domain_placement(client: DataHubClient, urn: str) -> Optional[_DomainPlacem
         urn=urn,
         name=properties.name,
         parent=properties.parentDomain or None,
+        deleted=is_soft_deleted(client, urn),
     )
+
+
+def _live_domain(client: DataHubClient, urn: str, what: str) -> _DomainPlacement:
+    """The domain at ``urn``, or a ValueError when it is missing or soft-deleted."""
+    placement = _domain_placement(client, urn)
+    if placement is None:
+        raise ValueError(
+            f"{what} does not exist in DataHub: {urn}. Use the search tool with an "
+            f"entity_type = domain filter to find existing domains."
+        )
+    if placement.deleted:
+        raise ValueError(
+            f"{what} not found: {urn} has been deleted. Use the search tool with an "
+            f"entity_type = domain filter to find existing domains."
+        )
+    return placement
 
 
 def _domain_ancestors(client: DataHubClient, placement: _DomainPlacement) -> List[str]:
@@ -320,9 +354,12 @@ def _domain_ancestors(client: DataHubClient, placement: _DomainPlacement) -> Lis
                 f"The domain hierarchy above {placement.urn} is deeper than "
                 f"{_MAX_DOMAIN_DEPTH} levels; cannot check where it sits."
             )
+        above = _domain_placement(client, parent)
+        if above is not None and above.deleted:
+            # A deleted ancestor ends the hierarchy as DataHub shows it.
+            break
         ancestors.append(parent)
         seen.add(parent)
-        above = _domain_placement(client, parent)
         parent = above.parent if above is not None else None
     return ancestors
 
@@ -363,8 +400,13 @@ def _find_sibling_domain(
 
     for domain in (result.get("listDomains") or {}).get("domains") or []:
         properties = (domain or {}).get("properties") or {}
-        # The server compares names exactly, so this does too.
-        if properties.get("name") == name and domain.get("urn"):
+        # The server compares names exactly, so this does too. The search index
+        # can still list a soft-deleted domain; skip it.
+        if (
+            properties.get("name") == name
+            and domain.get("urn")
+            and not is_soft_deleted(client, str(domain["urn"]))
+        ):
             return str(domain["urn"])
     return None
 
@@ -427,11 +469,8 @@ def create_domain(
     if not domain_name:
         raise ValueError("name cannot be empty")
     parent = _optional_domain_urn(parent_domain_urn, "parent_domain_urn")
-    if parent is not None and _domain_placement(client, parent) is None:
-        raise ValueError(
-            f"Parent domain does not exist in DataHub: {parent}. Use the search tool "
-            f"with an entity_type = domain filter to find existing domains."
-        )
+    if parent is not None:
+        _live_domain(client, parent, "Parent domain")
     description_text = (description or "").strip()
 
     urn: Optional[str] = None
@@ -441,7 +480,13 @@ def create_domain(
         if placement is None:
             urn = candidate
             break
-        if placement.name == domain_name and placement.parent == parent:
+        # A soft-deleted domain at this id counts as held by something else:
+        # creating into it would leave its removed status, so it would stay hidden.
+        if (
+            not placement.deleted
+            and placement.name == domain_name
+            and placement.parent == parent
+        ):
             return _existing_domain(candidate, bool(description_text))
     if urn is None:
         raise RuntimeError(
@@ -486,6 +531,7 @@ def create_domain(
             placement = _domain_placement(client, urn)
             if (
                 placement is not None
+                and not placement.deleted
                 and placement.name == domain_name
                 and placement.parent == parent
             ):
@@ -532,22 +578,12 @@ def move_domain(
     urn = _require_domain_urn(domain_urn, "domain_urn")
     parent = _optional_domain_urn(parent_domain_urn, "parent_domain_urn")
 
-    placement = _domain_placement(client, urn)
-    if placement is None:
-        raise ValueError(
-            f"Domain does not exist in DataHub: {urn}. Use the search tool with an "
-            f"entity_type = domain filter to find existing domains."
-        )
+    placement = _live_domain(client, urn, "Domain")
 
     if parent is not None:
         if parent == urn:
             raise ValueError(f"A domain cannot be moved under itself: {urn}")
-        parent_placement = _domain_placement(client, parent)
-        if parent_placement is None:
-            raise ValueError(
-                f"Parent domain does not exist in DataHub: {parent}. Use the search "
-                f"tool with an entity_type = domain filter to find existing domains."
-            )
+        parent_placement = _live_domain(client, parent, "Parent domain")
         if urn in _domain_ancestors(client, parent_placement):
             raise ValueError(
                 f"Cannot move {urn} under {parent}: {parent} is one of its own "

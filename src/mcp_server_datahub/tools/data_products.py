@@ -11,7 +11,7 @@ from datahub.sdk.main_client import DataHubClient
 from ..arg_validation import StrList
 from .. import graphql_helpers
 from ..version_requirements import min_version
-from .domains import _require_domain_urn, _validate_domain_urn
+from .domains import _require_domain_urn, _validate_domain_urn, is_soft_deleted
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,9 @@ class _DataProductInfo:
     parent: Optional[str]
     # The assets the data product holds: the source of truth for membership.
     assets: Tuple[str, ...]
+    # Soft-deleted: the aspects remain but DataHub hides the data product.
+    # Callers treat it as missing, and create_data_product never reuses its id.
+    deleted: bool = False
 
 
 def _data_product_info(client: DataHubClient, urn: str) -> Optional[_DataProductInfo]:
@@ -75,6 +78,7 @@ def _data_product_info(client: DataHubClient, urn: str) -> Optional[_DataProduct
         domain=domains.domains[0] if domains is not None and domains.domains else None,
         parent=getattr(properties, "parentDataProduct", None) or None,
         assets=tuple(str(asset.destinationUrn) for asset in properties.assets or []),
+        deleted=is_soft_deleted(client, urn),
     )
 
 
@@ -146,6 +150,10 @@ def _require_existing_data_product(
         raise ValueError(
             f"Data product does not exist in DataHub: {urn}. {_FIND_DATA_PRODUCTS}"
         )
+    if info.deleted:
+        raise ValueError(
+            f"Data product not found: {urn} has been deleted. {_FIND_DATA_PRODUCTS}"
+        )
     return info
 
 
@@ -176,7 +184,15 @@ def _derived_urn(domain: str, parent: Optional[str], name: str, slot: int) -> st
 def _matches(
     info: _DataProductInfo, domain: str, parent: Optional[str], name: str
 ) -> bool:
-    return info.name == name and info.domain == domain and info.parent == parent
+    # A soft-deleted data product never matches: as a derived id it counts as held
+    # by something else (creating into it would leave it hidden), and as a search
+    # hit it is skipped.
+    return (
+        not info.deleted
+        and info.name == name
+        and info.domain == domain
+        and info.parent == parent
+    )
 
 
 def _find_sibling_data_product(
@@ -329,6 +345,11 @@ def create_data_product(
         raise ValueError("name cannot be empty")
     domain = _require_domain_urn(domain_urn, "domain_urn")
     _validate_domain_urn(client, domain)
+    if is_soft_deleted(client, domain):
+        raise ValueError(
+            f"Domain not found: {domain} has been deleted. Use the search tool with "
+            f"an entity_type = domain filter to find existing domains."
+        )
 
     parent: Optional[str] = None
     if parent_data_product_urn is not None and parent_data_product_urn.strip():

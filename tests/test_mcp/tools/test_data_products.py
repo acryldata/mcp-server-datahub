@@ -8,6 +8,7 @@ from datahub.metadata.schema_classes import (
     DataProductAssociationClass,
     DataProductPropertiesClass,
     DomainsClass,
+    StatusClass,
 )
 
 from datahub_integrations.mcp import graphql_helpers
@@ -38,13 +39,17 @@ class Product:
         domain: Optional[str] = DOMAIN,
         parent: Optional[str] = None,
         assets: Sequence[str] = (),
+        removed: bool = False,
     ) -> None:
+        self.removed = removed
         self.name = name
         self.domain = domain
         self.parent = parent
         self.assets = list(assets)
 
     def aspect(self, aspect_type: type) -> Any:
+        if aspect_type is StatusClass:
+            return StatusClass(removed=self.removed)
         if aspect_type is DataProductPropertiesClass:
             return DataProductPropertiesClass(
                 name=self.name,
@@ -71,9 +76,11 @@ class FakeGraph:
         self,
         handlers: Dict[str, Handler],
         products: Optional[Dict[str, Any]] = None,
+        deleted: Sequence[str] = (),
     ) -> None:
         self.handlers = handlers
         self.products = products or {}
+        self.deleted = set(deleted)
         self.calls: List[tuple] = []
 
     def __call__(
@@ -91,6 +98,9 @@ class FakeGraph:
         return handler
 
     def get_aspect(self, urn: str, aspect_type: type) -> Any:
+        if aspect_type is StatusClass and urn not in self.products:
+            # Domains: live unless listed in ``deleted``.
+            return StatusClass(removed=urn in self.deleted)
         product = self.products.get(urn)
         if callable(product):
             product = product()
@@ -852,4 +862,87 @@ def test_remove_assets_none_in_data_product_changes_nothing():
 
     assert result["removed"] == []
     assert result["not_in_data_product"] == [DS_A]
+    assert fake.ops() == []
+
+
+# Soft-deleted data products and domains keep their aspects; only status says
+# they are gone.
+
+
+def test_create_data_product_skips_soft_deleted_product_at_derived_id():
+    slot0 = _derived_urn(DOMAIN, None, "Customer 360", 0)
+    slot1 = _derived_urn(DOMAIN, None, "Customer 360", 1)
+    fake = FakeGraph(
+        {
+            "getDomain": DOMAIN_EXISTS,
+            "findDataProducts": NO_SEARCH_HITS,
+            "createDataProduct": {"createDataProduct": {"urn": slot1}},
+        },
+        products={slot0: Product("Customer 360", removed=True)},
+    )
+
+    result = _run(fake, create_data_product, domain_urn=DOMAIN, name="Customer 360")
+
+    assert result == {"success": True, "data_product_urn": slot1, "created": True}
+    assert (
+        fake.variables_of("createDataProduct")["input"]["id"]
+        == slot1[len("urn:li:dataProduct:") :]
+    )
+
+
+def test_create_data_product_ignores_soft_deleted_sibling():
+    urn = _derived_urn(DOMAIN, None, "Customer 360", 0)
+    deleted_sibling = "urn:li:dataProduct:deleted-in-the-ui"
+    fake = FakeGraph(
+        {
+            "getDomain": DOMAIN_EXISTS,
+            "findDataProducts": _hits((deleted_sibling, "Customer 360")),
+            "createDataProduct": {"createDataProduct": {"urn": urn}},
+        },
+        products={deleted_sibling: Product("Customer 360", removed=True)},
+    )
+
+    result = _run(fake, create_data_product, domain_urn=DOMAIN, name="Customer 360")
+
+    assert result["created"] is True
+    assert result["data_product_urn"] == urn
+
+
+def test_create_data_product_rejects_soft_deleted_domain():
+    fake = FakeGraph({"getDomain": DOMAIN_EXISTS}, deleted=[DOMAIN])
+
+    with pytest.raises(ValueError, match="has been deleted"):
+        _run(fake, create_data_product, domain_urn=DOMAIN, name="Customer 360")
+    assert "createDataProduct" not in fake.ops()
+
+
+def test_create_data_product_rejects_soft_deleted_parent():
+    fake = FakeGraph(
+        {"getDomain": DOMAIN_EXISTS, "getDataProduct": _probe(nested_supported=True)},
+        products={PARENT_PRODUCT: Product("Parent", removed=True)},
+    )
+
+    with pytest.raises(ValueError, match="has been deleted"):
+        _run(
+            fake,
+            create_data_product,
+            domain_urn=DOMAIN,
+            name="Child",
+            parent_data_product_urn=PARENT_PRODUCT,
+        )
+    assert "createDataProduct" not in fake.ops()
+
+
+@pytest.mark.parametrize(
+    "tool", [add_assets_to_data_product, remove_assets_from_data_product]
+)
+def test_asset_tools_reject_soft_deleted_data_product(tool):
+    fake = _membership_fake(
+        {DS_A: [PRODUCT]},
+        _settings(True),
+        product=Product("C360", assets=[DS_A], removed=True),
+    )
+
+    with pytest.raises(ValueError, match="has been deleted"):
+        _run(fake, tool, data_product_urn=PRODUCT, entity_urns=[DS_A])
     assert fake.ops() == []

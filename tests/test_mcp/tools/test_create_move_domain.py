@@ -1,10 +1,10 @@
 """Tests for the create_domain and move_domain tools."""
 
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 from unittest.mock import MagicMock, patch
 
 import pytest
-from datahub.metadata.schema_classes import DomainPropertiesClass
+from datahub.metadata.schema_classes import DomainPropertiesClass, StatusClass
 
 from datahub_integrations.mcp import graphql_helpers
 from datahub_integrations.mcp.tools.domains import (
@@ -20,15 +20,21 @@ class FakeGraph:
     """Answers execute_graphql by operation name and records every call.
 
     get_aspect reads of domainProperties go to the "domainProperties" handler,
-    which gets the URN and returns a DomainPropertiesClass or None.
+    which gets the URN and returns a DomainPropertiesClass or None. Reads of
+    status mark the URNs in ``deleted`` as soft-deleted.
     """
 
-    def __init__(self, handlers: Dict[str, Handler]) -> None:
+    def __init__(
+        self, handlers: Dict[str, Handler], deleted: Sequence[str] = ()
+    ) -> None:
         self.handlers = handlers
+        self.deleted = set(deleted)
         self.calls: List[tuple] = []
         self.aspect_reads: List[str] = []
 
     def get_aspect(self, urn: str, aspect_type: type) -> Any:
+        if aspect_type is StatusClass:
+            return StatusClass(removed=urn in self.deleted)
         assert aspect_type is DomainPropertiesClass
         self.aspect_reads.append(urn)
         handler = self.handlers["domainProperties"]
@@ -541,3 +547,115 @@ def test_move_domain_descendant_walk_stops_on_cycle():
 
     assert result["success"] is True
     assert fake.variables_of("moveDomain")["input"]["parentDomain"] == a
+
+
+# Soft-deleted domains keep their aspects; only status says they are gone.
+
+
+def test_create_domain_skips_soft_deleted_domain_at_derived_id():
+    """Creating into a deleted domain's id would leave it hidden: use the next slot."""
+    slot0 = _derived_domain_urn("Marketing", None, 0)
+    slot1 = _derived_domain_urn("Marketing", None, 1)
+    fake = FakeGraph(
+        {
+            "domainProperties": _placements({slot0: _domain(slot0, "Marketing")}),
+            "findDomainsByName": {"listDomains": {"domains": []}},
+            "createDomain": {"createDomain": slot1},
+        },
+        deleted=[slot0],
+    )
+
+    result = _run(fake, create_domain, name="Marketing")
+
+    assert result == {"success": True, "domain_urn": slot1, "created": True}
+    assert fake.variables_of("createDomain")["input"]["id"] == slot1.split(":")[-1]
+
+
+def test_create_domain_ignores_soft_deleted_sibling():
+    urn = _derived_domain_urn("Marketing", None, 0)
+    deleted_sibling = "urn:li:domain:deleted-in-the-ui"
+    fake = FakeGraph(
+        {
+            "domainProperties": _placements({}),
+            "findDomainsByName": {
+                "listDomains": {
+                    "domains": [
+                        {"urn": deleted_sibling, "properties": {"name": "Marketing"}}
+                    ]
+                }
+            },
+            "createDomain": {"createDomain": urn},
+        },
+        deleted=[deleted_sibling],
+    )
+
+    result = _run(fake, create_domain, name="Marketing")
+
+    assert result["created"] is True
+    assert result["domain_urn"] == urn
+
+
+def test_create_domain_rejects_soft_deleted_parent():
+    parent = "urn:li:domain:gone"
+    fake = FakeGraph(
+        {"domainProperties": _placements({parent: _domain(parent, "Gone")})},
+        deleted=[parent],
+    )
+
+    with pytest.raises(ValueError, match="has been deleted"):
+        _run(fake, create_domain, name="X", parent_domain_urn=parent)
+    assert "createDomain" not in fake.ops()
+
+
+def test_move_domain_rejects_soft_deleted_domain():
+    fake = FakeGraph(
+        {
+            "domainProperties": _placements(
+                {CHILD: _domain(CHILD, "Child", [OLD_PARENT])}
+            )
+        },
+        deleted=[CHILD],
+    )
+
+    with pytest.raises(ValueError, match="has been deleted"):
+        _run(fake, move_domain, domain_urn=CHILD)
+    assert "moveDomain" not in fake.ops()
+
+
+def test_move_domain_rejects_soft_deleted_parent():
+    fake = FakeGraph(
+        {
+            "domainProperties": _placements(
+                {CHILD: _domain(CHILD, "Child"), NEW_PARENT: _domain(NEW_PARENT, "New")}
+            )
+        },
+        deleted=[NEW_PARENT],
+    )
+
+    with pytest.raises(ValueError, match="has been deleted"):
+        _run(fake, move_domain, domain_urn=CHILD, parent_domain_urn=NEW_PARENT)
+    assert "moveDomain" not in fake.ops()
+
+
+def test_move_domain_ancestor_walk_stops_at_soft_deleted_ancestor():
+    """CHILD sits under a deleted domain, so the target is not its sub-domain."""
+    deleted_mid = "urn:li:domain:deleted-mid"
+    target = "urn:li:domain:target"
+    fake = FakeGraph(
+        {
+            "domainProperties": _placements(
+                {
+                    CHILD: _domain(CHILD, "Child"),
+                    target: _domain(target, "Target", [deleted_mid]),
+                    deleted_mid: _domain(deleted_mid, "Mid", [CHILD]),
+                }
+            ),
+            "moveDomain": {"moveDomain": True},
+        },
+        deleted=[deleted_mid],
+    )
+
+    result = _run(fake, move_domain, domain_urn=CHILD, parent_domain_urn=target)
+
+    assert result["success"] is True
+    assert fake.variables_of("moveDomain")["input"]["parentDomain"] == target
