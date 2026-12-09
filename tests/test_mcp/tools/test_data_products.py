@@ -1,9 +1,14 @@
 """Tests for the data product tools."""
 
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 from unittest.mock import MagicMock, patch
 
 import pytest
+from datahub.metadata.schema_classes import (
+    DataProductAssociationClass,
+    DataProductPropertiesClass,
+    DomainsClass,
+)
 
 from datahub_integrations.mcp import graphql_helpers
 from datahub_integrations.mcp.tools.data_products import (
@@ -24,15 +29,51 @@ DS_B = "urn:li:dataset:(urn:li:dataPlatform:snowflake,db.schema.b,PROD)"
 DS_C = "urn:li:dataset:(urn:li:dataPlatform:snowflake,db.schema.c,PROD)"
 
 
+class Product:
+    """A data product as its aspects record it."""
+
+    def __init__(
+        self,
+        name: str,
+        domain: Optional[str] = DOMAIN,
+        parent: Optional[str] = None,
+        assets: Sequence[str] = (),
+    ) -> None:
+        self.name = name
+        self.domain = domain
+        self.parent = parent
+        self.assets = list(assets)
+
+    def aspect(self, aspect_type: type) -> Any:
+        if aspect_type is DataProductPropertiesClass:
+            return DataProductPropertiesClass(
+                name=self.name,
+                parentDataProduct=self.parent,
+                assets=[
+                    DataProductAssociationClass(destinationUrn=urn)
+                    for urn in self.assets
+                ],
+            )
+        assert aspect_type is DomainsClass
+        return DomainsClass(domains=[self.domain]) if self.domain else None
+
+
 class FakeGraph:
-    """Answers execute_graphql by operation name and records every call.
+    """Answers execute_graphql by operation name and get_aspect from ``products``.
 
     Handlers that are callables get (query, variables), so a test can tell the
     query execute_graphql sent with #[NEWER_GMS] lines on from its fallback.
+    ``products`` maps a URN to a Product, or to a callable returning one (or None)
+    so a test can change what later reads see.
     """
 
-    def __init__(self, handlers: Dict[str, Handler]) -> None:
+    def __init__(
+        self,
+        handlers: Dict[str, Handler],
+        products: Optional[Dict[str, Any]] = None,
+    ) -> None:
         self.handlers = handlers
+        self.products = products or {}
         self.calls: List[tuple] = []
 
     def __call__(
@@ -48,6 +89,12 @@ class FakeGraph:
         if isinstance(handler, Exception):
             raise handler
         return handler
+
+    def get_aspect(self, urn: str, aspect_type: type) -> Any:
+        product = self.products.get(urn)
+        if callable(product):
+            product = product()
+        return product.aspect(aspect_type) if product is not None else None
 
     def ops(self) -> List[str]:
         return [op for op, _ in self.calls]
@@ -68,34 +115,12 @@ def _clear_newer_gms_cache():
 def _run(fake: FakeGraph, fn: Callable, **kwargs: Any) -> Any:
     client = MagicMock()
     client._graph.execute_graphql.side_effect = fake
+    client._graph.get_aspect.side_effect = fake.get_aspect
     with patch(
         "datahub_integrations.mcp.graphql_helpers.get_datahub_client",
         return_value=client,
     ):
         return fn(**kwargs)
-
-
-def _product_entity(
-    urn: str,
-    name: str,
-    domain: Optional[str] = DOMAIN,
-    parent: Optional[str] = None,
-    nested_supported: bool = True,
-) -> dict:
-    properties: dict = {"name": name}
-    if nested_supported:
-        properties["parentDataProduct"] = {"urn": parent} if parent else None
-    return {
-        "urn": urn,
-        "type": "DATA_PRODUCT",
-        "properties": properties,
-        "domain": {"domain": {"urn": domain}} if domain else None,
-    }
-
-
-def _products(products: Dict[str, dict]) -> Callable[[str, dict], dict]:
-    """getDataProduct handler: the given data products exist, every other URN is free."""
-    return lambda q, v: {"entity": products.get(v["urn"])}
 
 
 DOMAIN_EXISTS = {
@@ -104,11 +129,54 @@ DOMAIN_EXISTS = {
 NO_SEARCH_HITS = {"searchAcrossEntities": {"searchResults": []}}
 
 
-def _memberships(members: Dict[str, List[str]]) -> Callable[[str, dict], dict]:
-    """getDataProductMemberships handler: asset -> data products. Unknown assets are null."""
+def _hits(*hits: tuple) -> dict:
+    """findDataProducts response with (urn, name) hits."""
+    return {
+        "searchAcrossEntities": {
+            "searchResults": [
+                {"entity": {"urn": urn, "properties": {"name": name}}}
+                for urn, name in hits
+            ]
+        }
+    }
+
+
+def _probe(nested_supported: bool) -> Callable[[str, dict], dict]:
+    """getDataProduct handler, used to tell whether the server has nested data products.
+
+    A server without them rejects the tagged parentDataProduct line, and
+    execute_graphql retries without it.
+    """
 
     def handler(query: str, variables: dict) -> dict:
-        entities = []
+        tagged_line_sent = any(
+            "parentDataProduct" in line and not line.lstrip().startswith("#")
+            for line in query.splitlines()
+        )
+        if tagged_line_sent and not nested_supported:
+            raise Exception(
+                "Validation error (FieldUndefined@[entity/properties/parentDataProduct])"
+            )
+        properties: dict = {"name": "Parent"}
+        if nested_supported:
+            properties["parentDataProduct"] = None
+        return {
+            "entity": {
+                "urn": variables["urn"],
+                "type": "DATA_PRODUCT",
+                "properties": properties,
+            }
+        }
+
+    return handler
+
+
+def _memberships(members: Dict[str, List[str]]) -> Callable[[str, dict], dict]:
+    """getDataProductMemberships handler: asset -> data products from the
+    relationship index. Unknown assets are null."""
+
+    def handler(query: str, variables: dict) -> dict:
+        entities: List[Optional[dict]] = []
         for urn in variables["urns"]:
             if urn not in members:
                 entities.append(None)
@@ -172,7 +240,6 @@ def test_create_data_product_creates_with_derived_id():
     fake = FakeGraph(
         {
             "getDomain": DOMAIN_EXISTS,
-            "getDataProduct": _products({}),
             "findDataProducts": NO_SEARCH_HITS,
             "createDataProduct": {"createDataProduct": {"urn": urn}},
         }
@@ -203,10 +270,7 @@ def test_create_data_product_creates_with_derived_id():
 def test_create_data_product_retry_returns_existing():
     urn = _derived_urn(DOMAIN, None, "Customer 360", 0)
     fake = FakeGraph(
-        {
-            "getDomain": DOMAIN_EXISTS,
-            "getDataProduct": _products({urn: _product_entity(urn, "Customer 360")}),
-        }
+        {"getDomain": DOMAIN_EXISTS}, products={urn: Product("Customer 360")}
     )
 
     result = _run(
@@ -228,34 +292,19 @@ def test_create_data_product_returns_sibling_with_other_id():
     fake = FakeGraph(
         {
             "getDomain": DOMAIN_EXISTS,
-            "getDataProduct": _products({}),
-            "findDataProducts": {
-                "searchAcrossEntities": {
-                    "searchResults": [
-                        {
-                            "entity": _product_entity(
-                                "urn:li:dataProduct:x", "Customer 360 v2"
-                            )
-                        },
-                        {
-                            "entity": _product_entity(
-                                "urn:li:dataProduct:y",
-                                "Customer 360",
-                                parent=PARENT_PRODUCT,
-                            )
-                        },
-                        {
-                            "entity": _product_entity(
-                                "urn:li:dataProduct:z",
-                                "Customer 360",
-                                domain="urn:li:domain:other",
-                            )
-                        },
-                        {"entity": _product_entity(existing, "Customer 360")},
-                    ]
-                }
-            },
-        }
+            "findDataProducts": _hits(
+                ("urn:li:dataProduct:x", "Customer 360 v2"),
+                ("urn:li:dataProduct:y", "Customer 360"),
+                ("urn:li:dataProduct:z", "Customer 360"),
+                (existing, "Customer 360"),
+            ),
+        },
+        products={
+            "urn:li:dataProduct:x": Product("Customer 360 v2"),
+            "urn:li:dataProduct:y": Product("Customer 360", parent=PARENT_PRODUCT),
+            "urn:li:dataProduct:z": Product("Customer 360", domain="urn:li:domain:o"),
+            existing: Product("Customer 360"),
+        },
     )
 
     result = _run(fake, create_data_product, domain_urn=DOMAIN, name="Customer 360")
@@ -264,17 +313,35 @@ def test_create_data_product_returns_sibling_with_other_id():
     assert "createDataProduct" not in fake.ops()
 
 
+def test_create_data_product_search_hit_confirmed_on_aspects():
+    """A search hit whose aspects put it elsewhere (index lag) is not reused."""
+    urn = _derived_urn(DOMAIN, None, "Customer 360", 0)
+    moved = "urn:li:dataProduct:moved-away"
+    fake = FakeGraph(
+        {
+            "getDomain": DOMAIN_EXISTS,
+            "findDataProducts": _hits((moved, "Customer 360")),
+            "createDataProduct": {"createDataProduct": {"urn": urn}},
+        },
+        products={moved: Product("Customer 360", domain="urn:li:domain:finance")},
+    )
+
+    result = _run(fake, create_data_product, domain_urn=DOMAIN, name="Customer 360")
+
+    assert result["created"] is True
+    assert result["data_product_urn"] == urn
+
+
 def test_create_data_product_with_parent():
     urn = _derived_urn(DOMAIN, PARENT_PRODUCT, "Child", 0)
     fake = FakeGraph(
         {
             "getDomain": DOMAIN_EXISTS,
-            "getDataProduct": _products(
-                {PARENT_PRODUCT: _product_entity(PARENT_PRODUCT, "Parent")}
-            ),
+            "getDataProduct": _probe(nested_supported=True),
             "findDataProducts": NO_SEARCH_HITS,
             "createDataProduct": {"createDataProduct": {"urn": urn}},
-        }
+        },
+        products={PARENT_PRODUCT: Product("Parent")},
     )
 
     result = _run(
@@ -291,21 +358,11 @@ def test_create_data_product_with_parent():
 
 
 def test_create_data_product_with_parent_on_server_without_nesting():
-    """Older servers lack parentDataProduct: the lookup falls back, and the tool refuses."""
-
-    def get_data_product(query: str, variables: dict) -> dict:
-        if any(
-            "parentDataProduct" in line and not line.lstrip().startswith("#")
-            for line in query.splitlines()
-        ):
-            raise Exception(
-                "Validation error (FieldUndefined@[entity/properties/parentDataProduct])"
-            )
-        return {
-            "entity": _product_entity(PARENT_PRODUCT, "Parent", nested_supported=False)
-        }
-
-    fake = FakeGraph({"getDomain": DOMAIN_EXISTS, "getDataProduct": get_data_product})
+    """Older servers lack parentDataProduct: the probe falls back, and the tool refuses."""
+    fake = FakeGraph(
+        {"getDomain": DOMAIN_EXISTS, "getDataProduct": _probe(nested_supported=False)},
+        products={PARENT_PRODUCT: Product("Parent")},
+    )
 
     with pytest.raises(ValueError, match="1.8.0"):
         _run(
@@ -316,49 +373,82 @@ def test_create_data_product_with_parent_on_server_without_nesting():
             parent_data_product_urn=PARENT_PRODUCT,
         )
     assert "createDataProduct" not in fake.ops()
-    # The first lookup failed on the unknown field and was retried without it.
+    # The first probe failed on the unknown field and was retried without it.
     assert fake.ops().count("getDataProduct") == 2
 
 
-def test_create_data_product_without_parent_on_older_server():
-    urn = _derived_urn(DOMAIN, None, "Customer 360", 0)
-    fake = FakeGraph(
+def _create_child_failing_with(error: str) -> FakeGraph:
+    return FakeGraph(
         {
             "getDomain": DOMAIN_EXISTS,
-            "getDataProduct": _products({}),
-            "findDataProducts": {
-                "searchAcrossEntities": {
-                    "searchResults": [
-                        {
-                            "entity": _product_entity(
-                                "urn:li:dataProduct:old",
-                                "Customer 360",
-                                nested_supported=False,
-                            )
-                        }
-                    ]
-                }
-            },
-        }
+            "getDataProduct": _probe(nested_supported=True),
+            "findDataProducts": NO_SEARCH_HITS,
+            "createDataProduct": Exception(error),
+        },
+        products={PARENT_PRODUCT: Product("Parent")},
     )
 
-    result = _run(fake, create_data_product, domain_urn=DOMAIN, name="Customer 360")
 
-    assert result["data_product_urn"] == "urn:li:dataProduct:old"
-    assert result["created"] is False
-    assert urn != result["data_product_urn"]
+def test_create_data_product_unknown_parent_field_means_old_server():
+    fake = _create_child_failing_with(
+        "Validation error (WrongType@[createDataProduct]) : argument 'input.properties' "
+        "with value 'ObjectValue{...}' contains a field not in "
+        "'CreateDataProductPropertiesInput': 'parentDataProduct'"
+    )
+    with pytest.raises(ValueError, match="1.8.0"):
+        _run(
+            fake,
+            create_data_product,
+            domain_urn=DOMAIN,
+            name="Child",
+            parent_data_product_urn=PARENT_PRODUCT,
+        )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        # The resolver repeats the whole input, parentDataProduct included, when
+        # anything after validation fails.
+        "Failed to create a new DataProduct from input {id=x, properties="
+        "{name=Child, parentDataProduct=urn:li:dataProduct:parent}}",
+        "Unauthorized to perform this action. Please contact your DataHub "
+        "administrator. input: {parentDataProduct=urn:li:dataProduct:parent}",
+    ],
+)
+def test_create_data_product_other_errors_mentioning_parent_are_surfaced(error):
+    fake = _create_child_failing_with(error)
+    with pytest.raises(RuntimeError) as excinfo:
+        _run(
+            fake,
+            create_data_product,
+            domain_urn=DOMAIN,
+            name="Child",
+            parent_data_product_urn=PARENT_PRODUCT,
+        )
+    assert "1.8.0" not in str(excinfo.value)
+    assert error in str(excinfo.value)
 
 
 def test_create_data_product_id_taken_returns_it():
     urn = _derived_urn(DOMAIN, None, "Customer 360", 0)
-    reads = iter([None, _product_entity(urn, "Customer 360")])
+    # Free at the first read; an overlapping call makes it before our create.
+    current: List[Optional[Product]] = [None]
+
+    def created_late() -> Optional[Product]:
+        return current[0]
+
+    def create(query: str, variables: dict) -> dict:
+        current[0] = Product("Customer 360")
+        raise Exception("This Data product already exists!")
+
     fake = FakeGraph(
         {
             "getDomain": DOMAIN_EXISTS,
-            "getDataProduct": lambda q, v: {"entity": next(reads)},
             "findDataProducts": NO_SEARCH_HITS,
-            "createDataProduct": Exception("This Data product already exists!"),
-        }
+            "createDataProduct": create,
+        },
+        products={urn: created_late},
     )
 
     result = _run(fake, create_data_product, domain_urn=DOMAIN, name="Customer 360")
@@ -370,7 +460,6 @@ def test_create_data_product_other_errors_raise():
     fake = FakeGraph(
         {
             "getDomain": DOMAIN_EXISTS,
-            "getDataProduct": _products({}),
             "findDataProducts": NO_SEARCH_HITS,
             "createDataProduct": Exception("Unauthorized to perform this action"),
         }
@@ -386,7 +475,7 @@ def test_create_data_product_missing_domain():
 
 
 def test_create_data_product_missing_parent():
-    fake = FakeGraph({"getDomain": DOMAIN_EXISTS, "getDataProduct": _products({})})
+    fake = FakeGraph({"getDomain": DOMAIN_EXISTS})
     with pytest.raises(ValueError, match="Data product does not exist"):
         _run(
             fake,
@@ -415,15 +504,21 @@ def test_create_data_product_input_validation(kwargs, match):
 
 
 def _membership_fake(
-    members: Dict[str, List[str]], settings: Handler, **mutations: Handler
+    members: Dict[str, List[str]],
+    settings: Handler,
+    assets: Sequence[str] = (),
+    product: Any = None,
+    **mutations: Handler,
 ) -> FakeGraph:
+    """``assets`` is what PRODUCT's own aspect holds; ``members`` is the
+    relationship index, which may disagree with it."""
     return FakeGraph(
         {
-            "getDataProduct": _products({PRODUCT: _product_entity(PRODUCT, "C360")}),
             "getDataProductMemberships": _memberships(members),
             "getDataProductSettings": settings,
             **mutations,
-        }
+        },
+        products={PRODUCT: product or Product("C360", assets=assets)},
     )
 
 
@@ -431,6 +526,7 @@ def test_add_assets_with_multiple_data_products_allowed():
     fake = _membership_fake(
         {DS_A: [OTHER_PRODUCT], DS_B: [PRODUCT]},
         _settings(True),
+        assets=[DS_B],
         batchAddToDataProducts={"batchAddToDataProducts": True},
     )
 
@@ -449,6 +545,19 @@ def test_add_assets_with_multiple_data_products_allowed():
         "input": {"dataProductUrns": [PRODUCT], "resourceUrns": [DS_A]}
     }
     assert "batchSetDataProduct" not in fake.ops()
+
+
+def test_add_assets_already_present_comes_from_the_products_own_assets():
+    """The relationship index lags: DS_A is in the aspect but has no edge yet."""
+    fake = _membership_fake({DS_A: []}, _settings(True), assets=[DS_A])
+
+    result = _run(
+        fake, add_assets_to_data_product, data_product_urn=PRODUCT, entity_urns=[DS_A]
+    )
+
+    assert result["added"] == []
+    assert result["already_present"] == [DS_A]
+    assert "batchAddToDataProducts" not in fake.ops()
 
 
 def test_add_assets_with_one_data_product_per_asset_replaces():
@@ -518,7 +627,7 @@ def test_add_assets_single_mode_reports_mode_even_without_previous_products():
 
 
 def test_add_assets_single_mode_nothing_added_is_not_replaced():
-    fake = _membership_fake({DS_A: [PRODUCT]}, _settings(False))
+    fake = _membership_fake({DS_A: [PRODUCT]}, _settings(False), assets=[DS_A])
 
     result = _run(
         fake, add_assets_to_data_product, data_product_urn=PRODUCT, entity_urns=[DS_A]
@@ -531,7 +640,9 @@ def test_add_assets_single_mode_nothing_added_is_not_replaced():
 
 def test_add_assets_all_already_present_changes_nothing():
     fake = _membership_fake(
-        {DS_A: [PRODUCT], DS_B: [PRODUCT, OTHER_PRODUCT]}, _settings(True)
+        {DS_A: [PRODUCT], DS_B: [PRODUCT, OTHER_PRODUCT]},
+        _settings(True),
+        assets=[DS_A, DS_B],
     )
 
     result = _run(
@@ -544,7 +655,7 @@ def test_add_assets_all_already_present_changes_nothing():
     assert result["added"] == []
     assert result["already_present"] == [DS_A, DS_B]
     assert result["replaced_existing"] is False
-    assert fake.ops() == ["getDataProduct", "getDataProductMemberships"]
+    assert fake.ops() == ["getDataProductMemberships"]
 
 
 def test_add_assets_rejects_unknown_assets():
@@ -560,7 +671,7 @@ def test_add_assets_rejects_unknown_assets():
 
 
 def test_add_assets_rejects_missing_data_product():
-    fake = FakeGraph({"getDataProduct": _products({})})
+    fake = FakeGraph({})
     with pytest.raises(ValueError, match="Data product does not exist"):
         _run(
             fake,
@@ -584,9 +695,7 @@ def test_add_assets_rejects_missing_data_product():
     ],
 )
 def test_add_assets_input_validation(kwargs, match):
-    fake = FakeGraph(
-        {"getDataProduct": _products({PRODUCT: _product_entity(PRODUCT, "C360")})}
-    )
+    fake = FakeGraph({}, products={PRODUCT: Product("C360")})
     with pytest.raises(ValueError, match=match):
         _run(fake, add_assets_to_data_product, **kwargs)
 
@@ -613,6 +722,7 @@ def test_remove_assets_with_multiple_data_products_allowed():
     fake = _membership_fake(
         {DS_A: [PRODUCT, OTHER_PRODUCT], DS_B: [OTHER_PRODUCT]},
         _settings(True),
+        assets=[DS_A],
         batchRemoveFromDataProducts={"batchRemoveFromDataProducts": True},
     )
 
@@ -632,11 +742,27 @@ def test_remove_assets_with_multiple_data_products_allowed():
     assert "batchSetDataProduct" not in fake.ops()
 
 
+def _product_emptied_by_unset(assets: List[str], removable: List[str]) -> tuple:
+    """A data product whose assets lose ``removable`` once batchSetDataProduct runs."""
+    state = {"assets": list(assets)}
+
+    def unset(query: str, variables: dict) -> dict:
+        targets = variables["input"]["resourceUrns"]
+        state["assets"] = [
+            a for a in state["assets"] if not (a in targets and a in removable)
+        ]
+        return {"batchSetDataProduct": True}
+
+    return (lambda: Product("C360", assets=state["assets"])), unset
+
+
 def test_remove_assets_with_one_data_product_per_asset_unsets():
+    product, unset = _product_emptied_by_unset([DS_A], removable=[DS_A])
     fake = _membership_fake(
         {DS_A: [PRODUCT], DS_B: []},
         _settings_on_server_without_flag,
-        batchSetDataProduct={"batchSetDataProduct": True},
+        product=product,
+        batchSetDataProduct=unset,
     )
 
     result = _run(
@@ -653,10 +779,54 @@ def test_remove_assets_with_one_data_product_per_asset_unsets():
     }
 
 
+def test_remove_assets_membership_comes_from_the_products_own_assets():
+    """DS_A is in the aspect but the relationship index has no edge for it yet."""
+    fake = _membership_fake(
+        {DS_A: []},
+        _settings(True),
+        assets=[DS_A],
+        batchRemoveFromDataProducts={"batchRemoveFromDataProducts": True},
+    )
+
+    result = _run(
+        fake,
+        remove_assets_from_data_product,
+        data_product_urn=PRODUCT,
+        entity_urns=[DS_A],
+    )
+
+    assert result["removed"] == [DS_A]
+    assert result["not_in_data_product"] == []
+
+
+def test_remove_assets_single_mode_reports_assets_the_unset_missed():
+    """The unset follows lagging edges and reports success; DS_B stays in the aspect."""
+    product, unset = _product_emptied_by_unset([DS_A, DS_B], removable=[DS_A])
+    fake = _membership_fake(
+        {DS_A: [PRODUCT], DS_B: []},
+        _settings(False),
+        product=product,
+        batchSetDataProduct=unset,
+    )
+
+    with pytest.raises(RuntimeError) as excinfo:
+        _run(
+            fake,
+            remove_assets_from_data_product,
+            data_product_urn=PRODUCT,
+            entity_urns=[DS_A, DS_B],
+        )
+    message = str(excinfo.value)
+    assert f"{DS_B} is still in {PRODUCT}" in message
+    assert f"({DS_A} removed)" in message
+    assert "again is safe" in message
+
+
 def test_remove_assets_single_mode_refuses_to_drop_other_data_products():
     fake = _membership_fake(
         {DS_A: [PRODUCT, OTHER_PRODUCT]},
         _settings(False),
+        assets=[DS_A],
         batchSetDataProduct={"batchSetDataProduct": True},
     )
 
@@ -682,4 +852,4 @@ def test_remove_assets_none_in_data_product_changes_nothing():
 
     assert result["removed"] == []
     assert result["not_in_data_product"] == [DS_A]
-    assert fake.ops() == ["getDataProduct", "getDataProductMemberships"]
+    assert fake.ops() == []

@@ -3,8 +3,9 @@
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
+from datahub.metadata.schema_classes import DataProductPropertiesClass, DomainsClass
 from datahub.sdk.main_client import DataHubClient
 
 from ..arg_validation import StrList
@@ -45,34 +46,46 @@ _NO_NESTED_DATA_PRODUCTS = (
 
 @dataclass(frozen=True)
 class _DataProductInfo:
+    """A data product as its own aspects record it.
+
+    Read from the dataProductProperties and domains aspects rather than from
+    GraphQL, whose resolved entities and search index can leave things out or lag.
+    """
+
     urn: str
     name: Optional[str]
     domain: Optional[str]
     parent: Optional[str]
-    # False when the server has no nested data products, so `parent` is unknown.
-    supports_parent: bool
-
-
-def _info_from_entity(entity: Optional[dict]) -> Optional[_DataProductInfo]:
-    if not entity or not entity.get("urn"):
-        return None
-    properties = entity.get("properties")
-    if not isinstance(properties, dict):
-        return None
-    parent = properties.get("parentDataProduct")
-    domain = ((entity.get("domain") or {}).get("domain") or {}).get("urn")
-    return _DataProductInfo(
-        urn=str(entity["urn"]),
-        name=properties.get("name"),
-        domain=domain,
-        parent=parent.get("urn") if isinstance(parent, dict) else None,
-        # execute_graphql drops the parentDataProduct line on servers without it.
-        supports_parent="parentDataProduct" in properties,
-    )
+    # The assets the data product holds: the source of truth for membership.
+    assets: Tuple[str, ...]
 
 
 def _data_product_info(client: DataHubClient, urn: str) -> Optional[_DataProductInfo]:
     """The data product at ``urn``, or None when there is none."""
+    try:
+        properties = client._graph.get_aspect(urn, DataProductPropertiesClass)
+        if properties is None:
+            return None
+        domains = client._graph.get_aspect(urn, DomainsClass)
+    except Exception as e:
+        raise RuntimeError(f"Failed to look up data product {urn}: {str(e)}") from e
+    return _DataProductInfo(
+        urn=urn,
+        name=properties.name,
+        domain=domains.domains[0] if domains is not None and domains.domains else None,
+        parent=getattr(properties, "parentDataProduct", None) or None,
+        assets=tuple(str(asset.destinationUrn) for asset in properties.assets or []),
+    )
+
+
+def _server_has_nested_data_products(client: DataHubClient, urn: str) -> bool:
+    """Whether the server's GraphQL schema has parentDataProduct (DataHub 1.8.0+).
+
+    execute_graphql drops the tagged parentDataProduct line on servers without
+    it, so the key is missing from the response there. When the response says
+    nothing either way, assume support: createDataProduct still refuses an
+    unknown input field, and that refusal is reported as an old server.
+    """
     try:
         result = graphql_helpers.execute_graphql(
             client._graph,
@@ -82,10 +95,34 @@ def _data_product_info(client: DataHubClient, urn: str) -> Optional[_DataProduct
         )
     except Exception as e:
         raise RuntimeError(f"Failed to look up data product {urn}: {str(e)}") from e
-    entity = result.get("entity")
-    if not entity or entity.get("type") != "DATA_PRODUCT":
-        return None
-    return _info_from_entity(entity)
+    properties = (result.get("entity") or {}).get("properties")
+    if not isinstance(properties, dict):
+        return True
+    return "parentDataProduct" in properties
+
+
+def _is_unknown_parent_field_error(message: str) -> bool:
+    """Whether the server rejected parentDataProduct as an unknown input field.
+
+    Only a GraphQL validation error about that field means an old server. The
+    create resolver wraps every later failure (authorization, ingestion) in a
+    message that repeats the whole input, parentDataProduct included.
+    """
+    if "parentDataProduct" not in message:
+        return False
+    if "Failed to create a new DataProduct" in message:
+        return False
+    return any(
+        marker in message
+        for marker in (
+            "Validation error",
+            "ValidationError",
+            "WrongType",
+            "FieldUndefined",
+            "is not defined for input",
+            "not present in the input type",
+        )
+    )
 
 
 def _require_data_product_urn(value: Optional[str], param: str) -> str:
@@ -164,7 +201,12 @@ def _find_sibling_data_product(
 
     search = result.get("searchAcrossEntities") or {}
     for hit in search.get("searchResults") or []:
-        info = _info_from_entity((hit or {}).get("entity"))
+        entity = (hit or {}).get("entity") or {}
+        properties = entity.get("properties") or {}
+        if properties.get("name") != name or not entity.get("urn"):
+            continue
+        # The search index can lag; confirm the domain and parent on the aspects.
+        info = _data_product_info(client, str(entity["urn"]))
         if info is not None and _matches(info, domain, parent, name):
             return info.urn
     return None
@@ -293,7 +335,7 @@ def create_data_product(
         parent_info = _require_existing_data_product(
             client, parent_data_product_urn, "parent_data_product_urn"
         )
-        if not parent_info.supports_parent:
+        if not _server_has_nested_data_products(client, parent_info.urn):
             raise ValueError(_NO_NESTED_DATA_PRODUCTS)
         parent = parent_info.urn
     description_text = (description or "").strip()
@@ -345,7 +387,7 @@ def create_data_product(
             info = _data_product_info(client, urn)
             if info is not None and _matches(info, domain, parent, product_name):
                 return _existing_data_product(urn, bool(description_text))
-        if parent is not None and "parentDataProduct" in message:
+        if parent is not None and _is_unknown_parent_field_error(message):
             raise ValueError(_NO_NESTED_DATA_PRODUCTS) from e
         raise RuntimeError(f"Error creating data product: {message}") from e
 
@@ -395,9 +437,8 @@ def add_assets_to_data_product(
     """
     client = graphql_helpers.get_datahub_client()
 
-    product = _require_existing_data_product(
-        client, data_product_urn, "data_product_urn"
-    ).urn
+    info = _require_existing_data_product(client, data_product_urn, "data_product_urn")
+    product = info.urn
     urns = _require_entity_urns(entity_urns)
 
     memberships = _memberships(client, urns)
@@ -407,8 +448,10 @@ def add_assets_to_data_product(
             f"The following entity URNs do not exist in DataHub: {', '.join(missing)}"
         )
 
-    already_present = [urn for urn in urns if product in memberships[urn]]
-    to_add = [urn for urn in urns if product not in memberships[urn]]
+    # The data product's own assets list says what is in it; the relationship
+    # index can lag behind it.
+    already_present = [urn for urn in urns if urn in info.assets]
+    to_add = [urn for urn in urns if urn not in info.assets]
     if not to_add:
         return {
             "success": True,
@@ -491,13 +534,13 @@ def remove_assets_from_data_product(
     """
     client = graphql_helpers.get_datahub_client()
 
-    product = _require_existing_data_product(
-        client, data_product_urn, "data_product_urn"
-    ).urn
+    info = _require_existing_data_product(client, data_product_urn, "data_product_urn")
+    product = info.urn
     urns = _require_entity_urns(entity_urns)
 
-    memberships = _memberships(client, urns)
-    to_remove = [urn for urn in urns if product in memberships.get(urn, set())]
+    # The data product's own assets list says what is in it; the relationship
+    # index can lag behind it.
+    to_remove = [urn for urn in urns if urn in info.assets]
     not_in_data_product = [urn for urn in urns if urn not in to_remove]
     if not to_remove:
         return {
@@ -518,8 +561,10 @@ def remove_assets_from_data_product(
         )
     else:
         # With one data product per asset, unsetting takes each asset out of the
-        # data product it is in, which is this one.
-        others = [urn for urn in to_remove if memberships[urn] - {product}]
+        # data product it is in, which is this one. The relationship index says
+        # whether an asset is also in another data product.
+        memberships = _memberships(client, to_remove)
+        others = [urn for urn in to_remove if memberships.get(urn, set()) - {product}]
         if others:
             raise RuntimeError(
                 f"Cannot remove only {product} from {', '.join(others)}: they also "
@@ -533,6 +578,22 @@ def remove_assets_from_data_product(
             operation_name="batchSetDataProduct",
             mutation_input={"dataProductUrn": None, "resourceUrns": to_remove},
         )
+        # The unset finds an asset's data products through the relationship
+        # index, which can lag, and reports success even when it found none.
+        # Check this data product's own assets list.
+        after = _data_product_info(client, product)
+        still_there = [
+            urn for urn in to_remove if after is not None and urn in after.assets
+        ]
+        if still_there:
+            removed = [urn for urn in to_remove if urn not in still_there]
+            raise RuntimeError(
+                f"DataHub reported success, but {', '.join(still_there)} "
+                f"{'is' if len(still_there) == 1 else 'are'} still in {product}"
+                + (f" ({', '.join(removed)} removed)" if removed else "")
+                + ". Its index of data product membership may lag behind; "
+                "calling remove_assets_from_data_product again is safe."
+            )
 
     message = f"Removed {len(to_remove)} asset(s) from {product}"
     if not_in_data_product:

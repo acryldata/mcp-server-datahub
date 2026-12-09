@@ -4,6 +4,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from unittest.mock import MagicMock, patch
 
 import pytest
+from datahub.metadata.schema_classes import DomainPropertiesClass
 
 from datahub_integrations.mcp import graphql_helpers
 from datahub_integrations.mcp.tools.domains import (
@@ -16,11 +17,22 @@ Handler = Union[dict, Exception, Callable[[dict], Any]]
 
 
 class FakeGraph:
-    """Answers execute_graphql by operation name and records every call."""
+    """Answers execute_graphql by operation name and records every call.
+
+    get_aspect reads of domainProperties go to the "domainProperties" handler,
+    which gets the URN and returns a DomainPropertiesClass or None.
+    """
 
     def __init__(self, handlers: Dict[str, Handler]) -> None:
         self.handlers = handlers
         self.calls: List[tuple] = []
+        self.aspect_reads: List[str] = []
+
+    def get_aspect(self, urn: str, aspect_type: type) -> Any:
+        assert aspect_type is DomainPropertiesClass
+        self.aspect_reads.append(urn)
+        handler = self.handlers["domainProperties"]
+        return handler(urn) if callable(handler) else handler
 
     def __call__(
         self,
@@ -55,6 +67,7 @@ def _clear_newer_gms_cache():
 def _run(fake: FakeGraph, fn: Callable, **kwargs: Any) -> Any:
     client = MagicMock()
     client._graph.execute_graphql.side_effect = fake
+    client._graph.get_aspect.side_effect = fake.get_aspect
     with patch(
         "datahub_integrations.mcp.graphql_helpers.get_datahub_client",
         return_value=client,
@@ -62,20 +75,20 @@ def _run(fake: FakeGraph, fn: Callable, **kwargs: Any) -> Any:
         return fn(**kwargs)
 
 
-def _domain(urn: str, name: str, ancestors: Optional[List[str]] = None) -> dict:
-    return {
-        "entity": {
-            "urn": urn,
-            "type": "DOMAIN",
-            "properties": {"name": name},
-            "parentDomains": {"domains": [{"urn": u} for u in ancestors or []]},
-        }
-    }
+def _domain(
+    urn: str, name: str, ancestors: Optional[List[str]] = None
+) -> DomainPropertiesClass:
+    """The domainProperties aspect of ``urn``; only the nearest ancestor is stored."""
+    return DomainPropertiesClass(
+        name=name, parentDomain=ancestors[0] if ancestors else None
+    )
 
 
-def _placements(domains: Dict[str, dict]) -> Callable[[dict], dict]:
-    """getDomainPlacement handler: the given domains exist, every other URN is free."""
-    return lambda v: domains.get(v["urn"], {"entity": None})
+def _placements(
+    domains: Dict[str, DomainPropertiesClass],
+) -> Callable[[str], Optional[DomainPropertiesClass]]:
+    """domainProperties handler: the given domains exist, every other URN is free."""
+    return lambda urn: domains.get(urn)
 
 
 # create_domain
@@ -94,7 +107,7 @@ def test_create_domain_creates_with_derived_id():
     urn = _derived_domain_urn("Marketing", None, 0)
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements({}),
+            "domainProperties": _placements({}),
             "findDomainsByName": {"listDomains": {"domains": []}},
             "createDomain": {"createDomain": urn},
         }
@@ -118,7 +131,7 @@ def test_create_domain_under_parent_sends_parent():
     urn = _derived_domain_urn("Paid Media", parent, 0)
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements({parent: _domain(parent, "Marketing")}),
+            "domainProperties": _placements({parent: _domain(parent, "Marketing")}),
             "findDomainsByName": {"listDomains": {"domains": []}},
             "createDomain": {"createDomain": urn},
         }
@@ -137,7 +150,7 @@ def test_create_domain_under_parent_sends_parent():
 def test_create_domain_retry_returns_existing_without_creating():
     urn = _derived_domain_urn("Marketing", None, 0)
     fake = FakeGraph(
-        {"getDomainPlacement": _placements({urn: _domain(urn, "Marketing")})}
+        {"domainProperties": _placements({urn: _domain(urn, "Marketing")})}
     )
 
     result = _run(fake, create_domain, name="Marketing", description="ignored")
@@ -153,7 +166,7 @@ def test_create_domain_returns_sibling_with_other_id():
     existing = "urn:li:domain:made-in-the-ui"
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements({}),
+            "domainProperties": _placements({}),
             "findDomainsByName": {
                 "listDomains": {
                     "domains": [
@@ -178,7 +191,7 @@ def test_create_domain_ignores_fuzzy_name_matches():
     urn = _derived_domain_urn("Marketing", None, 0)
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements({}),
+            "domainProperties": _placements({}),
             "findDomainsByName": {
                 "listDomains": {
                     "domains": [
@@ -205,7 +218,7 @@ def test_create_domain_skips_derived_id_held_by_renamed_domain():
     slot1 = _derived_domain_urn("Marketing", None, 1)
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements({slot0: _domain(slot0, "Renamed")}),
+            "domainProperties": _placements({slot0: _domain(slot0, "Renamed")}),
             "findDomainsByName": {"listDomains": {"domains": []}},
             "createDomain": {"createDomain": slot1},
         }
@@ -223,7 +236,7 @@ def test_create_domain_same_name_under_other_parent_is_not_reused():
     slot1 = _derived_domain_urn("Marketing", None, 1)
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements(
+            "domainProperties": _placements(
                 {slot0: _domain(slot0, "Marketing", ["urn:li:domain:moved-under"])}
             ),
             "findDomainsByName": {"listDomains": {"domains": []}},
@@ -251,7 +264,7 @@ def test_create_domain_name_conflict_returns_sibling():
     )
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements({}),
+            "domainProperties": _placements({}),
             "findDomainsByName": lambda v: next(searches),
             "createDomain": Exception(
                 '"Marketing" already exists in this domain. Please pick a unique name.'
@@ -268,10 +281,10 @@ def test_create_domain_name_conflict_returns_sibling():
 
 def test_create_domain_id_taken_by_concurrent_call_returns_it():
     urn = _derived_domain_urn("Marketing", None, 0)
-    reads = iter([{"entity": None}, _domain(urn, "Marketing")])
+    reads = iter([None, _domain(urn, "Marketing")])
     fake = FakeGraph(
         {
-            "getDomainPlacement": lambda v: next(reads),
+            "domainProperties": lambda v: next(reads),
             "findDomainsByName": {"listDomains": {"domains": []}},
             "createDomain": Exception("This Domain already exists!"),
         }
@@ -285,7 +298,7 @@ def test_create_domain_id_taken_by_concurrent_call_returns_it():
 def test_create_domain_other_errors_raise():
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements({}),
+            "domainProperties": _placements({}),
             "findDomainsByName": {"listDomains": {"domains": []}},
             "createDomain": Exception("Unauthorized to perform this action"),
         }
@@ -296,7 +309,7 @@ def test_create_domain_other_errors_raise():
 
 
 def test_create_domain_rejects_missing_parent():
-    fake = FakeGraph({"getDomainPlacement": _placements({})})
+    fake = FakeGraph({"domainProperties": _placements({})})
 
     with pytest.raises(ValueError, match="Parent domain does not exist"):
         _run(fake, create_domain, name="X", parent_domain_urn="urn:li:domain:nope")
@@ -327,7 +340,7 @@ NEW_PARENT = "urn:li:domain:new-parent"
 def test_move_domain_under_parent():
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements(
+            "domainProperties": _placements(
                 {
                     CHILD: _domain(CHILD, "Child", [OLD_PARENT]),
                     NEW_PARENT: _domain(NEW_PARENT, "New"),
@@ -349,7 +362,7 @@ def test_move_domain_under_parent():
 def test_move_domain_to_top_level():
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements(
+            "domainProperties": _placements(
                 {CHILD: _domain(CHILD, "Child", [OLD_PARENT])}
             ),
             "moveDomain": {"moveDomain": True},
@@ -370,7 +383,7 @@ def test_move_domain_already_there_is_noop(ancestors, parent):
     domains = {CHILD: _domain(CHILD, "Child", ancestors)}
     if parent:
         domains[parent] = _domain(parent, "Parent")
-    fake = FakeGraph({"getDomainPlacement": _placements(domains)})
+    fake = FakeGraph({"domainProperties": _placements(domains)})
 
     result = _run(fake, move_domain, domain_urn=CHILD, parent_domain_urn=parent)
 
@@ -383,7 +396,7 @@ def test_move_domain_under_own_descendant_is_refused():
     grandchild = "urn:li:domain:grandchild"
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements(
+            "domainProperties": _placements(
                 {
                     CHILD: _domain(CHILD, "Child", [OLD_PARENT]),
                     grandchild: _domain(grandchild, "Grandchild", [CHILD, OLD_PARENT]),
@@ -399,7 +412,7 @@ def test_move_domain_under_own_descendant_is_refused():
 
 def test_move_domain_under_itself_is_refused():
     fake = FakeGraph(
-        {"getDomainPlacement": _placements({CHILD: _domain(CHILD, "Child")})}
+        {"domainProperties": _placements({CHILD: _domain(CHILD, "Child")})}
     )
     with pytest.raises(ValueError, match="under itself"):
         _run(fake, move_domain, domain_urn=CHILD, parent_domain_urn=CHILD)
@@ -409,7 +422,7 @@ def test_move_domain_under_itself_is_refused():
 def test_move_domain_server_descendant_refusal_is_clear():
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements(
+            "domainProperties": _placements(
                 {CHILD: _domain(CHILD, "Child"), NEW_PARENT: _domain(NEW_PARENT, "New")}
             ),
             "moveDomain": Exception(
@@ -424,7 +437,7 @@ def test_move_domain_server_descendant_refusal_is_clear():
 def test_move_domain_name_conflict_is_clear():
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements(
+            "domainProperties": _placements(
                 {CHILD: _domain(CHILD, "Child"), NEW_PARENT: _domain(NEW_PARENT, "New")}
             ),
             "moveDomain": Exception(
@@ -437,14 +450,14 @@ def test_move_domain_name_conflict_is_clear():
 
 
 def test_move_domain_missing_domain():
-    fake = FakeGraph({"getDomainPlacement": _placements({})})
+    fake = FakeGraph({"domainProperties": _placements({})})
     with pytest.raises(ValueError, match="Domain does not exist"):
         _run(fake, move_domain, domain_urn=CHILD)
 
 
 def test_move_domain_missing_parent():
     fake = FakeGraph(
-        {"getDomainPlacement": _placements({CHILD: _domain(CHILD, "Child")})}
+        {"domainProperties": _placements({CHILD: _domain(CHILD, "Child")})}
     )
     with pytest.raises(ValueError, match="Parent domain does not exist"):
         _run(fake, move_domain, domain_urn=CHILD, parent_domain_urn=NEW_PARENT)
@@ -453,7 +466,7 @@ def test_move_domain_missing_parent():
 def test_move_domain_returns_false():
     fake = FakeGraph(
         {
-            "getDomainPlacement": _placements(
+            "domainProperties": _placements(
                 {CHILD: _domain(CHILD, "Child", [OLD_PARENT])}
             ),
             "moveDomain": {"moveDomain": False},
@@ -461,3 +474,70 @@ def test_move_domain_returns_false():
     )
     with pytest.raises(RuntimeError, match="returned false"):
         _run(fake, move_domain, domain_urn=CHILD)
+
+
+def test_move_domain_reads_parent_from_aspect_not_graphql():
+    """GraphQL parentDomains hides parents the caller cannot view; the aspect does not.
+
+    The domain's direct parent is only in its domainProperties aspect, so the
+    move is not mistaken for a no-op and no GraphQL lookup is made.
+    """
+    hidden_parent = "urn:li:domain:hidden"
+    fake = FakeGraph(
+        {
+            "domainProperties": _placements(
+                {CHILD: _domain(CHILD, "Child", [hidden_parent])}
+            ),
+            "moveDomain": {"moveDomain": True},
+        }
+    )
+
+    result = _run(fake, move_domain, domain_urn=CHILD)
+
+    assert "top level" in result["message"]
+    assert fake.ops() == ["moveDomain"]
+
+
+def test_move_domain_descendant_check_walks_aspects():
+    """The target's ancestors are read level by level from each aspect."""
+    mid = "urn:li:domain:mid"
+    leaf = "urn:li:domain:leaf"
+    fake = FakeGraph(
+        {
+            "domainProperties": _placements(
+                {
+                    CHILD: _domain(CHILD, "Child", [OLD_PARENT]),
+                    mid: _domain(mid, "Mid", [CHILD]),
+                    leaf: _domain(leaf, "Leaf", [mid]),
+                    OLD_PARENT: _domain(OLD_PARENT, "Old"),
+                }
+            )
+        }
+    )
+
+    with pytest.raises(ValueError, match="sub-domains"):
+        _run(fake, move_domain, domain_urn=CHILD, parent_domain_urn=leaf)
+    assert "moveDomain" not in fake.ops()
+    assert fake.aspect_reads[:3] == [CHILD, leaf, mid]
+
+
+def test_move_domain_descendant_walk_stops_on_cycle():
+    a = "urn:li:domain:a"
+    b = "urn:li:domain:b"
+    fake = FakeGraph(
+        {
+            "domainProperties": _placements(
+                {
+                    CHILD: _domain(CHILD, "Child"),
+                    a: _domain(a, "A", [b]),
+                    b: _domain(b, "B", [a]),
+                }
+            ),
+            "moveDomain": {"moveDomain": True},
+        }
+    )
+
+    result = _run(fake, move_domain, domain_urn=CHILD, parent_domain_urn=a)
+
+    assert result["success"] is True
+    assert fake.variables_of("moveDomain")["input"]["parentDomain"] == a

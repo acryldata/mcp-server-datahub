@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass
 from typing import List, Optional
 
+from datahub.metadata.schema_classes import DomainPropertiesClass
 from datahub.sdk.main_client import DataHubClient
 
 from ..arg_validation import StrList
@@ -27,6 +28,8 @@ _DOMAIN_ID_SLOTS = 10
 # Children of one parent to compare against a name: an exact match ranks near
 # the top of a search for it.
 _NAME_MATCH_CANDIDATES = 50
+# How far move_domain walks up the hierarchy when checking for a cycle.
+_MAX_DOMAIN_DEPTH = 100
 
 
 def _validate_domain_urn(client: DataHubClient, domain_urn: str) -> None:
@@ -260,12 +263,8 @@ class _DomainPlacement:
 
     urn: str
     name: Optional[str]
-    # Nearest parent first; empty for a top-level domain.
-    ancestors: List[str]
-
-    @property
-    def parent(self) -> Optional[str]:
-        return self.ancestors[0] if self.ancestors else None
+    # The direct parent; None for a top-level domain.
+    parent: Optional[str]
 
 
 def _require_domain_urn(value: Optional[str], param: str) -> str:
@@ -287,26 +286,45 @@ def _optional_domain_urn(value: Optional[str], param: str) -> Optional[str]:
 
 
 def _domain_placement(client: DataHubClient, urn: str) -> Optional[_DomainPlacement]:
-    """The domain's name and ancestors, or None when no domain has this URN."""
+    """The domain's name and direct parent, or None when no domain has this URN.
+
+    Read from the domainProperties aspect rather than GraphQL parentDomains, which
+    leaves out parents the caller cannot view and so can report a nested domain
+    as top-level or under its grandparent.
+    """
     try:
-        result = graphql_helpers.execute_graphql(
-            client._graph,
-            query=_domains_gql,
-            variables={"urn": urn},
-            operation_name="getDomainPlacement",
-        )
+        properties = client._graph.get_aspect(urn, DomainPropertiesClass)
     except Exception as e:
         raise RuntimeError(f"Failed to look up domain {urn}: {str(e)}") from e
-
-    entity = result.get("entity")
-    if not entity or entity.get("type") != "DOMAIN" or not entity.get("properties"):
+    if properties is None:
         return None
-    parents = (entity.get("parentDomains") or {}).get("domains") or []
     return _DomainPlacement(
-        urn=entity.get("urn") or urn,
-        name=entity["properties"].get("name"),
-        ancestors=[p["urn"] for p in parents if p and p.get("urn")],
+        urn=urn,
+        name=properties.name,
+        parent=properties.parentDomain or None,
     )
+
+
+def _domain_ancestors(client: DataHubClient, placement: _DomainPlacement) -> List[str]:
+    """The domain's ancestors, nearest first, read from each domainProperties aspect.
+
+    Stops at _MAX_DOMAIN_DEPTH levels or on a cycle, so a corrupt hierarchy cannot
+    loop forever.
+    """
+    ancestors: List[str] = []
+    seen = {placement.urn}
+    parent = placement.parent
+    while parent is not None and parent not in seen:
+        if len(ancestors) >= _MAX_DOMAIN_DEPTH:
+            raise RuntimeError(
+                f"The domain hierarchy above {placement.urn} is deeper than "
+                f"{_MAX_DOMAIN_DEPTH} levels; cannot check where it sits."
+            )
+        ancestors.append(parent)
+        seen.add(parent)
+        above = _domain_placement(client, parent)
+        parent = above.parent if above is not None else None
+    return ancestors
 
 
 def _derived_domain_urn(name: str, parent: Optional[str], slot: int) -> str:
@@ -530,7 +548,7 @@ def move_domain(
                 f"Parent domain does not exist in DataHub: {parent}. Use the search "
                 f"tool with an entity_type = domain filter to find existing domains."
             )
-        if urn in parent_placement.ancestors:
+        if urn in _domain_ancestors(client, parent_placement):
             raise ValueError(
                 f"Cannot move {urn} under {parent}: {parent} is one of its own "
                 f"sub-domains. Pick a parent outside this domain's subtree, or leave "

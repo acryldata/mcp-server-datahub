@@ -1,24 +1,7 @@
-# Domain lookups and writes used by create_domain and move_domain.
+# Domain lookups and writes used by create_domain and move_domain. Where a
+# domain sits is read from its domainProperties aspect instead, since GraphQL
+# parentDomains leaves out parents the caller cannot view.
 # Every operation here exists on DataHub 1.0.0 and later.
-
-# The domain's name and its ancestors, nearest parent first. `entity` is null
-# when no domain has this URN.
-query getDomainPlacement($urn: String!) {
-  entity(urn: $urn) {
-    urn
-    type
-    ... on Domain {
-      properties {
-        name
-      }
-      parentDomains {
-        domains {
-          urn
-        }
-      }
-    }
-  }
-}
 
 # Lists only the direct children of $parentDomain (the top-level domains when it
 # is null). Search is fuzzy: the caller compares the names it returns.
