@@ -1,7 +1,7 @@
-# Whether an asset may belong to several data products. The flag arrived in
-# DataHub 1.7.0: on older servers execute_graphql drops the tagged line, and the
-# missing key means one data product per asset. readOnlyModeEnabled is there so
-# the selection is never empty.
+# multipleDataProductsPerAsset arrived in DataHub 1.7.0; older servers get the
+# fallback without it, meaning one data product per asset. It has its own file
+# so that fallback cannot drop it on servers that only lack parentDataProduct.
+# readOnlyModeEnabled keeps the fallback selection non-empty.
 query getDataProductSettings {
   appConfig {
     featureFlags {

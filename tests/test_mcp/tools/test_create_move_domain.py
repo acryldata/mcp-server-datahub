@@ -17,13 +17,6 @@ Handler = Union[dict, Exception, Callable[[dict], Any]]
 
 
 class FakeGraph:
-    """Answers execute_graphql by operation name and records every call.
-
-    get_aspect reads of domainProperties go to the "domainProperties" handler,
-    which gets the URN and returns a DomainPropertiesClass or None. Reads of
-    status mark the URNs in ``deleted`` as soft-deleted.
-    """
-
     def __init__(
         self, handlers: Dict[str, Handler], deleted: Sequence[str] = ()
     ) -> None:
@@ -84,7 +77,7 @@ def _run(fake: FakeGraph, fn: Callable, **kwargs: Any) -> Any:
 def _domain(
     urn: str, name: str, ancestors: Optional[List[str]] = None
 ) -> DomainPropertiesClass:
-    """The domainProperties aspect of ``urn``; only the nearest ancestor is stored."""
+    """The aspect stores only the direct parent, so only ancestors[0] is used."""
     return DomainPropertiesClass(
         name=name, parentDomain=ancestors[0] if ancestors else None
     )
@@ -93,7 +86,6 @@ def _domain(
 def _placements(
     domains: Dict[str, DomainPropertiesClass],
 ) -> Callable[[str], Optional[DomainPropertiesClass]]:
-    """domainProperties handler: the given domains exist, every other URN is free."""
     return lambda urn: domains.get(urn)
 
 
@@ -237,7 +229,6 @@ def test_create_domain_skips_derived_id_held_by_renamed_domain():
 
 
 def test_create_domain_same_name_under_other_parent_is_not_reused():
-    """A derived id whose domain has the name but sits under another parent is skipped."""
     slot0 = _derived_domain_urn("Marketing", None, 0)
     slot1 = _derived_domain_urn("Marketing", None, 1)
     fake = FakeGraph(
@@ -483,11 +474,7 @@ def test_move_domain_returns_false():
 
 
 def test_move_domain_reads_parent_from_aspect_not_graphql():
-    """GraphQL parentDomains hides parents the caller cannot view; the aspect does not.
-
-    The domain's direct parent is only in its domainProperties aspect, so the
-    move is not mistaken for a no-op and no GraphQL lookup is made.
-    """
+    """GraphQL parentDomains would drop a parent the caller cannot view."""
     hidden_parent = "urn:li:domain:hidden"
     fake = FakeGraph(
         {
@@ -505,7 +492,6 @@ def test_move_domain_reads_parent_from_aspect_not_graphql():
 
 
 def test_move_domain_descendant_check_walks_aspects():
-    """The target's ancestors are read level by level from each aspect."""
     mid = "urn:li:domain:mid"
     leaf = "urn:li:domain:leaf"
     fake = FakeGraph(
@@ -549,11 +535,10 @@ def test_move_domain_descendant_walk_stops_on_cycle():
     assert fake.variables_of("moveDomain")["input"]["parentDomain"] == a
 
 
-# Soft-deleted domains keep their aspects; only status says they are gone.
+# Soft delete keeps the other aspects; only status marks the domain removed.
 
 
 def test_create_domain_skips_soft_deleted_domain_at_derived_id():
-    """Creating into a deleted domain's id would leave it hidden: use the next slot."""
     slot0 = _derived_domain_urn("Marketing", None, 0)
     slot1 = _derived_domain_urn("Marketing", None, 1)
     fake = FakeGraph(
@@ -638,7 +623,6 @@ def test_move_domain_rejects_soft_deleted_parent():
 
 
 def test_move_domain_ancestor_walk_stops_at_soft_deleted_ancestor():
-    """CHILD sits under a deleted domain, so the target is not its sub-domain."""
     deleted_mid = "urn:li:domain:deleted-mid"
     target = "urn:li:domain:target"
     fake = FakeGraph(

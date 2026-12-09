@@ -31,8 +31,6 @@ DS_C = "urn:li:dataset:(urn:li:dataPlatform:snowflake,db.schema.c,PROD)"
 
 
 class Product:
-    """A data product as its aspects record it."""
-
     def __init__(
         self,
         name: str,
@@ -64,14 +62,6 @@ class Product:
 
 
 class FakeGraph:
-    """Answers execute_graphql by operation name and get_aspect from ``products``.
-
-    Handlers that are callables get (query, variables), so a test can tell the
-    query execute_graphql sent with #[NEWER_GMS] lines on from its fallback.
-    ``products`` maps a URN to a Product, or to a callable returning one (or None)
-    so a test can change what later reads see.
-    """
-
     def __init__(
         self,
         handlers: Dict[str, Handler],
@@ -99,7 +89,6 @@ class FakeGraph:
 
     def get_aspect(self, urn: str, aspect_type: type) -> Any:
         if aspect_type is StatusClass and urn not in self.products:
-            # Domains: live unless listed in ``deleted``.
             return StatusClass(removed=urn in self.deleted)
         product = self.products.get(urn)
         if callable(product):
@@ -140,7 +129,6 @@ NO_SEARCH_HITS = {"searchAcrossEntities": {"searchResults": []}}
 
 
 def _hits(*hits: tuple) -> dict:
-    """findDataProducts response with (urn, name) hits."""
     return {
         "searchAcrossEntities": {
             "searchResults": [
@@ -152,11 +140,8 @@ def _hits(*hits: tuple) -> dict:
 
 
 def _probe(nested_supported: bool) -> Callable[[str, dict], dict]:
-    """getDataProduct handler, used to tell whether the server has nested data products.
-
-    A server without them rejects the tagged parentDataProduct line, and
-    execute_graphql retries without it.
-    """
+    """A server without nested data products rejects the tagged field, and
+    execute_graphql retries without it."""
 
     def handler(query: str, variables: dict) -> dict:
         tagged_line_sent = any(
@@ -182,9 +167,6 @@ def _probe(nested_supported: bool) -> Callable[[str, dict], dict]:
 
 
 def _memberships(members: Dict[str, List[str]]) -> Callable[[str, dict], dict]:
-    """getDataProductMemberships handler: asset -> data products from the
-    relationship index. Unknown assets are null."""
-
     def handler(query: str, variables: dict) -> dict:
         entities: List[Optional[dict]] = []
         for urn in variables["urns"]:
@@ -218,7 +200,7 @@ def _settings(multiple: bool) -> dict:
 
 
 def _settings_on_server_without_flag(query: str, variables: dict) -> dict:
-    """An older server: the flag is unknown, so only the fallback query works."""
+    """Servers before 1.7.0 reject the flag field; only the fallback works."""
     active = [
         line
         for line in query.splitlines()
@@ -324,7 +306,7 @@ def test_create_data_product_returns_sibling_with_other_id():
 
 
 def test_create_data_product_search_hit_confirmed_on_aspects():
-    """A search hit whose aspects put it elsewhere (index lag) is not reused."""
+    """The search index still lists it under the old domain."""
     urn = _derived_urn(DOMAIN, None, "Customer 360", 0)
     moved = "urn:li:dataProduct:moved-away"
     fake = FakeGraph(
@@ -368,7 +350,6 @@ def test_create_data_product_with_parent():
 
 
 def test_create_data_product_with_parent_on_server_without_nesting():
-    """Older servers lack parentDataProduct: the probe falls back, and the tool refuses."""
     fake = FakeGraph(
         {"getDomain": DOMAIN_EXISTS, "getDataProduct": _probe(nested_supported=False)},
         products={PARENT_PRODUCT: Product("Parent")},
@@ -383,7 +364,6 @@ def test_create_data_product_with_parent_on_server_without_nesting():
             parent_data_product_urn=PARENT_PRODUCT,
         )
     assert "createDataProduct" not in fake.ops()
-    # The first probe failed on the unknown field and was retried without it.
     assert fake.ops().count("getDataProduct") == 2
 
 
@@ -418,8 +398,7 @@ def test_create_data_product_unknown_parent_field_means_old_server():
 @pytest.mark.parametrize(
     "error",
     [
-        # The resolver repeats the whole input, parentDataProduct included, when
-        # anything after validation fails.
+        # The resolver echoes its whole input in any post-validation failure.
         "Failed to create a new DataProduct from input {id=x, properties="
         "{name=Child, parentDataProduct=urn:li:dataProduct:parent}}",
         "Unauthorized to perform this action. Please contact your DataHub "
@@ -442,7 +421,7 @@ def test_create_data_product_other_errors_mentioning_parent_are_surfaced(error):
 
 def test_create_data_product_id_taken_returns_it():
     urn = _derived_urn(DOMAIN, None, "Customer 360", 0)
-    # Free at the first read; an overlapping call makes it before our create.
+    # An overlapping call makes it between our read and our create.
     current: List[Optional[Product]] = [None]
 
     def created_late() -> Optional[Product]:
@@ -520,8 +499,8 @@ def _membership_fake(
     product: Any = None,
     **mutations: Handler,
 ) -> FakeGraph:
-    """``assets`` is what PRODUCT's own aspect holds; ``members`` is the
-    relationship index, which may disagree with it."""
+    """``members`` mimics the relationship index, which can disagree with the
+    data product's own ``assets``."""
     return FakeGraph(
         {
             "getDataProductMemberships": _memberships(members),
@@ -558,7 +537,7 @@ def test_add_assets_with_multiple_data_products_allowed():
 
 
 def test_add_assets_already_present_comes_from_the_products_own_assets():
-    """The relationship index lags: DS_A is in the aspect but has no edge yet."""
+    """The relationship index has no edge for DS_A yet."""
     fake = _membership_fake({DS_A: []}, _settings(True), assets=[DS_A])
 
     result = _run(
@@ -587,7 +566,6 @@ def test_add_assets_with_one_data_product_per_asset_replaces():
     assert result["added"] == [DS_A, DS_B]
     assert result["already_present"] == []
     assert result["replaced_existing"] is True
-    # Only DS_A was in another data product; the message names it alone.
     moved_part = result["message"].split("moved out", 1)[1]
     assert DS_A in moved_part
     assert DS_B not in moved_part
@@ -609,8 +587,6 @@ def test_add_assets_on_server_without_the_flag_uses_set():
     )
 
     assert result["added"] == [DS_A]
-    # The flag reports the mode that ran, not whether this asset had another
-    # data product (DS_A had none).
     assert result["replaced_existing"] is True
     assert "moved out" not in result["message"]
     assert fake.ops().count("getDataProductSettings") == 2
@@ -753,7 +729,7 @@ def test_remove_assets_with_multiple_data_products_allowed():
 
 
 def _product_emptied_by_unset(assets: List[str], removable: List[str]) -> tuple:
-    """A data product whose assets lose ``removable`` once batchSetDataProduct runs."""
+    """The unset only removes assets it finds edges for, but always returns true."""
     state = {"assets": list(assets)}
 
     def unset(query: str, variables: dict) -> dict:
@@ -790,7 +766,7 @@ def test_remove_assets_with_one_data_product_per_asset_unsets():
 
 
 def test_remove_assets_membership_comes_from_the_products_own_assets():
-    """DS_A is in the aspect but the relationship index has no edge for it yet."""
+    """The relationship index has no edge for DS_A yet."""
     fake = _membership_fake(
         {DS_A: []},
         _settings(True),
@@ -810,7 +786,7 @@ def test_remove_assets_membership_comes_from_the_products_own_assets():
 
 
 def test_remove_assets_single_mode_reports_assets_the_unset_missed():
-    """The unset follows lagging edges and reports success; DS_B stays in the aspect."""
+    """DS_B has no edge yet, so the unset misses it but still returns true."""
     product, unset = _product_emptied_by_unset([DS_A, DS_B], removable=[DS_A])
     fake = _membership_fake(
         {DS_A: [PRODUCT], DS_B: []},
@@ -865,8 +841,7 @@ def test_remove_assets_none_in_data_product_changes_nothing():
     assert fake.ops() == []
 
 
-# Soft-deleted data products and domains keep their aspects; only status says
-# they are gone.
+# Soft delete keeps the other aspects; only status marks the entity removed.
 
 
 def test_create_data_product_skips_soft_deleted_product_at_derived_id():

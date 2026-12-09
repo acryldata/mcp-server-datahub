@@ -17,18 +17,16 @@ logger = logging.getLogger(__name__)
 DOMAIN_PREFIX = "urn:li:domain:"
 _domains_gql = (graphql_helpers.GQL_DIR / "domains.gql").read_text()
 
-# The server's refusal of a second domain with the same name under one parent.
+# GMS reports these as error text only.
 _NAME_CONFLICT = "already exists in this domain"
-# The server's refusal of an id that is already taken.
 _ID_TAKEN = "already exists!"
-# Derived domain ids are UUIDv5s in this namespace (see _derived_domain_urn).
+# Same namespace and key as DataHub Core's create_domain, so each server finds
+# domains the other made.
 _DOMAIN_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "urn:li:domain")
-# Derived ids create_domain tries for one name and parent.
 _DOMAIN_ID_SLOTS = 10
-# Children of one parent to compare against a name: an exact match ranks near
-# the top of a search for it.
+# An exact name match ranks near the top of a search for it.
 _NAME_MATCH_CANDIDATES = 50
-# How far move_domain walks up the hierarchy when checking for a cycle.
+# Bounds the ancestor walk if the stored hierarchy is corrupt.
 _MAX_DOMAIN_DEPTH = 100
 
 
@@ -259,14 +257,9 @@ def remove_domains(
 
 @dataclass(frozen=True)
 class _DomainPlacement:
-    """Where an existing domain sits in the domain hierarchy."""
-
     urn: str
     name: Optional[str]
-    # The direct parent; None for a top-level domain.
     parent: Optional[str]
-    # Soft-deleted: the aspects remain but DataHub hides the domain. Callers
-    # treat it as missing, and create_domain never reuses its id.
     deleted: bool = False
 
 
@@ -289,11 +282,7 @@ def _optional_domain_urn(value: Optional[str], param: str) -> Optional[str]:
 
 
 def is_soft_deleted(client: DataHubClient, urn: str) -> bool:
-    """Whether the entity's status aspect marks it removed.
-
-    A soft-deleted entity keeps its other aspects, so reading them alone makes it
-    look live.
-    """
+    """Soft delete keeps an entity's other aspects, so only status tells it apart."""
     try:
         status = client._graph.get_aspect(urn, StatusClass)
     except Exception as e:
@@ -302,13 +291,8 @@ def is_soft_deleted(client: DataHubClient, urn: str) -> bool:
 
 
 def _domain_placement(client: DataHubClient, urn: str) -> Optional[_DomainPlacement]:
-    """The domain's name and direct parent, or None when no domain has this URN.
-
-    Read from the domainProperties aspect rather than GraphQL parentDomains, which
-    leaves out parents the caller cannot view and so can report a nested domain
-    as top-level or under its grandparent. A soft-deleted domain comes back with
-    deleted=True.
-    """
+    """Read from the aspect because GraphQL parentDomains drops parents the
+    caller cannot view, making a nested domain look top-level."""
     try:
         properties = client._graph.get_aspect(urn, DomainPropertiesClass)
     except Exception as e:
@@ -324,7 +308,6 @@ def _domain_placement(client: DataHubClient, urn: str) -> Optional[_DomainPlacem
 
 
 def _live_domain(client: DataHubClient, urn: str, what: str) -> _DomainPlacement:
-    """The domain at ``urn``, or a ValueError when it is missing or soft-deleted."""
     placement = _domain_placement(client, urn)
     if placement is None:
         raise ValueError(
@@ -340,11 +323,6 @@ def _live_domain(client: DataHubClient, urn: str, what: str) -> _DomainPlacement
 
 
 def _domain_ancestors(client: DataHubClient, placement: _DomainPlacement) -> List[str]:
-    """The domain's ancestors, nearest first, read from each domainProperties aspect.
-
-    Stops at _MAX_DOMAIN_DEPTH levels or on a cycle, so a corrupt hierarchy cannot
-    loop forever.
-    """
     ancestors: List[str] = []
     seen = {placement.urn}
     parent = placement.parent
@@ -356,7 +334,6 @@ def _domain_ancestors(client: DataHubClient, placement: _DomainPlacement) -> Lis
             )
         above = _domain_placement(client, parent)
         if above is not None and above.deleted:
-            # A deleted ancestor ends the hierarchy as DataHub shows it.
             break
         ancestors.append(parent)
         seen.add(parent)
@@ -365,17 +342,9 @@ def _domain_ancestors(client: DataHubClient, placement: _DomainPlacement) -> Lis
 
 
 def _derived_domain_urn(name: str, parent: Optional[str], slot: int) -> str:
-    """The URN create_domain tries in ``slot`` for the domain ``name`` under ``parent``.
-
-    The id is derived from the name and parent rather than random, so a repeated
-    call finds the domain by a direct read. The server's own check for a sibling
-    with the same name runs on the search index, which lags writes: two quick
-    calls with random ids could both pass it and make two domains.
-
-    Slot 0 is the usual id. A domain made this way can later be renamed or moved
-    while keeping its id; the next slot is then tried, so a repeated call walks
-    the same ids and stops at the same domain.
-    """
+    """Derived, not random: GMS's sibling-name check runs on the lagging search
+    index, so two quick calls with random ids could both make the domain. Later
+    slots cover a domain at an earlier id that was since renamed or moved."""
     key = f"{parent or ''}/{name}" + (f"#{slot}" if slot else "")
     return f"{DOMAIN_PREFIX}{uuid.uuid5(_DOMAIN_ID_NAMESPACE, key)}"
 
@@ -383,7 +352,6 @@ def _derived_domain_urn(name: str, parent: Optional[str], slot: int) -> str:
 def _find_sibling_domain(
     client: DataHubClient, name: str, parent: Optional[str]
 ) -> Optional[str]:
-    """The URN of the domain called exactly ``name`` directly under ``parent``."""
     try:
         result = graphql_helpers.execute_graphql(
             client._graph,
@@ -400,8 +368,7 @@ def _find_sibling_domain(
 
     for domain in (result.get("listDomains") or {}).get("domains") or []:
         properties = (domain or {}).get("properties") or {}
-        # The server compares names exactly, so this does too. The search index
-        # can still list a soft-deleted domain; skip it.
+        # GMS compares names exactly; the index can still list deleted domains.
         if (
             properties.get("name") == name
             and domain.get("urn")
@@ -433,31 +400,22 @@ def create_domain(
 ) -> dict:
     """Create a domain, or return the existing domain with that name under the same parent.
 
-    Domains group assets by business area (e.g. "Marketing", "Finance"). To put
-    assets in a domain that may not exist yet, call create_domain, then pass the
-    `domain_urn` it returns to set_domains.
-
-    Calling create_domain again with the same name and parent is safe: it returns
-    the same domain with created=false instead of making a second one. This also
-    holds for a domain with that name made some other way, e.g. in the DataHub UI.
-
-    Domain names are unique among the direct children of one parent (or among the
-    top-level domains) and are compared exactly: the same name under a different
-    parent is a different domain.
+    Pass the returned `domain_urn` to set_domains to put assets in the domain.
+    Safe to retry: an existing domain with the same exact name under the same
+    parent (including one made in the UI) is returned with created=false. The same
+    name under a different parent is a different domain.
 
     Args:
-        name: The domain's display name, e.g. "Marketing".
-        description: Optional description. Only applied when the domain is new.
-        parent_domain_urn: Optional URN of an existing domain to nest this one
-            under (e.g. "urn:li:domain:marketing"). Leave it out for a top-level
-            domain.
+        name: Display name, e.g. "Marketing".
+        description: Only applied when the domain is new.
+        parent_domain_urn: Existing domain to nest under. Omit for a top-level domain.
 
     Returns:
         Dictionary with:
         - success: True
-        - domain_urn: The domain's URN, to pass to set_domains
-        - created: True when this call made the domain, false when it already existed
-        - note: Present when a description was given for a domain that already existed
+        - domain_urn: The domain's URN
+        - created: Whether this call made the domain
+        - note: Present when a description was given for an existing domain
 
     Examples:
         create_domain(name="Marketing", description="Campaign and customer data")
@@ -480,8 +438,8 @@ def create_domain(
         if placement is None:
             urn = candidate
             break
-        # A soft-deleted domain at this id counts as held by something else:
-        # creating into it would leave its removed status, so it would stay hidden.
+        # Never reuse a soft-deleted domain's id: the create would keep its
+        # removed status, so the new domain would stay hidden.
         if (
             not placement.deleted
             and placement.name == domain_name
@@ -495,7 +453,7 @@ def create_domain(
             f"domain in the DataHub UI, or pick another name."
         )
 
-    # A domain with this name that was not made by this tool, e.g. in the UI.
+    # Catches same-name domains with other ids, e.g. made in the UI.
     sibling = _find_sibling_domain(client, domain_name, parent)
     if sibling is not None:
         return _existing_domain(sibling, bool(description_text))
@@ -516,7 +474,7 @@ def create_domain(
     except Exception as e:
         message = str(e)
         if _NAME_CONFLICT in message:
-            # The sibling reached the search index after the lookup above.
+            # The search index lagged behind GMS's check; look again.
             sibling = _find_sibling_domain(client, domain_name, parent)
             if sibling is not None:
                 return _existing_domain(sibling, bool(description_text))
@@ -526,8 +484,7 @@ def create_domain(
                 f"with an entity_type = domain filter to find it."
             ) from e
         if _ID_TAKEN in message:
-            # An overlapping call, or an earlier call whose reply was lost, made
-            # this domain after the lookup above.
+            # A concurrent call, or an earlier one whose reply was lost.
             placement = _domain_placement(client, urn)
             if (
                 placement is not None
@@ -552,17 +509,13 @@ def move_domain(
 ) -> dict:
     """Move a domain under another domain, or to the top level.
 
-    The domain keeps its URN, its sub-domains and its assets; only its place in
-    the domain hierarchy changes. Moving a domain to where it already is succeeds
-    without changing anything.
-
-    A domain cannot be moved under itself or under one of its own sub-domains,
-    and its name must be free among the children of the new parent.
+    The domain keeps its URN, sub-domains and assets. Moving it to where it
+    already is changes nothing. It cannot go under itself or one of its own
+    sub-domains, and its name must be free under the new parent.
 
     Args:
-        domain_urn: URN of the domain to move (e.g. "urn:li:domain:paid-media").
-        parent_domain_urn: URN of the domain to move it under. Leave it out to
-            make the domain a top-level domain.
+        domain_urn: The domain to move.
+        parent_domain_urn: The new parent. Omit to move it to the top level.
 
     Returns:
         Dictionary with:

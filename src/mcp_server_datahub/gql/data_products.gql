@@ -1,10 +1,6 @@
-# Data product lookups and writes that work on every supported server.
-# Nested data products (parentDataProduct) arrived in DataHub 1.8.0: on older
-# servers execute_graphql drops the tagged line, and the caller reads the missing
-# key as "this server has no nested data products".
+# Validates on DataHub 1.0.0+. parentDataProduct arrived in 1.8.0; a missing key
+# in the fallback response means the server has no nested data products.
 
-# Used to tell whether the server has nested data products; the data product
-# itself is read from its aspects.
 query getDataProduct($urn: String!) {
   entity(urn: $urn) {
     urn
@@ -23,9 +19,7 @@ query getDataProduct($urn: String!) {
   }
 }
 
-# Data products in one domain whose name matches $query. Search is fuzzy and
-# lags writes: the caller compares the names and confirms each match on the
-# data product's aspects.
+# Search is fuzzy and lags writes, so callers confirm hits on the aspects.
 query findDataProducts($query: String!, $domainUrn: String!, $count: Int!) {
   searchAcrossEntities(
     input: {
@@ -49,10 +43,8 @@ query findDataProducts($query: String!, $domainUrn: String!, $count: Int!) {
   }
 }
 
-# The data products each asset belongs to, from the relationship index (which
-# can lag). Used only to tell whether an asset is also in another data product;
-# whether it is in a given one comes from that data product's assets aspect.
-# `entities` holds null for a URN that does not exist.
+# The relationship index can lag the data product's own assets aspect, so this
+# is only trusted for "is the asset also in another data product".
 query getDataProductMemberships($urns: [String!]!) {
   entities(urns: $urns) {
     urn
@@ -79,9 +71,8 @@ mutation createDataProduct($input: CreateDataProductInput!) {
   }
 }
 
-# Adds the assets to the data product. Unless the server allows several data
-# products per asset, this also takes them out of any other data product. A
-# null dataProductUrn takes the assets out of every data product.
+# With one data product per asset, this moves assets out of their previous
+# data product; a null dataProductUrn takes them out of all of them.
 mutation batchSetDataProduct($input: BatchSetDataProductInput!) {
   batchSetDataProduct(input: $input)
 }

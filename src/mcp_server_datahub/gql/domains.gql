@@ -1,10 +1,6 @@
-# Domain lookups and writes used by create_domain and move_domain. Where a
-# domain sits is read from its domainProperties aspect instead, since GraphQL
-# parentDomains leaves out parents the caller cannot view.
-# Every operation here exists on DataHub 1.0.0 and later.
+# All operations exist on DataHub 1.0.0 and later.
 
-# Lists only the direct children of $parentDomain (the top-level domains when it
-# is null). Search is fuzzy: the caller compares the names it returns.
+# Search is fuzzy, so callers compare names exactly.
 query findDomainsByName($query: String!, $parentDomain: String, $count: Int!) {
   listDomains(
     input: { query: $query, parentDomain: $parentDomain, start: 0, count: $count }
@@ -22,7 +18,6 @@ mutation createDomain($input: CreateDomainInput!) {
   createDomain(input: $input)
 }
 
-# A null parentDomain moves the domain to the top level.
 mutation moveDomain($input: MoveDomainInput!) {
   moveDomain(input: $input)
 }

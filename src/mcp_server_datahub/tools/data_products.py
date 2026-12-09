@@ -24,14 +24,13 @@ _data_products_multi_gql = (
     graphql_helpers.GQL_DIR / "data_products_multi.gql"
 ).read_text()
 
-# The server's refusal of an id that is already taken.
+# GMS reports a taken id as error text only.
 _ID_TAKEN = "already exists!"
-# Derived data product ids are UUIDv5s in this namespace (see _derived_urn).
+# Same namespace and key as DataHub Core's create_data_product, so each server
+# finds data products the other made.
 _DATA_PRODUCT_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "urn:li:dataProduct")
-# Derived ids create_data_product tries for one domain, parent and name.
 _DATA_PRODUCT_ID_SLOTS = 10
-# Data products of one domain to compare against a name: an exact match ranks
-# near the top of a search for it.
+# An exact name match ranks near the top of a search for it.
 _NAME_MATCH_CANDIDATES = 50
 _FIND_DATA_PRODUCTS = (
     "Use the search tool with an entity_type = dataProduct filter to find data "
@@ -46,25 +45,18 @@ _NO_NESTED_DATA_PRODUCTS = (
 
 @dataclass(frozen=True)
 class _DataProductInfo:
-    """A data product as its own aspects record it.
-
-    Read from the dataProductProperties and domains aspects rather than from
-    GraphQL, whose resolved entities and search index can leave things out or lag.
-    """
+    """From the aspects, because GraphQL's resolved entities and the search and
+    relationship indexes can omit or lag what the data product actually holds."""
 
     urn: str
     name: Optional[str]
     domain: Optional[str]
     parent: Optional[str]
-    # The assets the data product holds: the source of truth for membership.
     assets: Tuple[str, ...]
-    # Soft-deleted: the aspects remain but DataHub hides the data product.
-    # Callers treat it as missing, and create_data_product never reuses its id.
     deleted: bool = False
 
 
 def _data_product_info(client: DataHubClient, urn: str) -> Optional[_DataProductInfo]:
-    """The data product at ``urn``, or None when there is none."""
     try:
         properties = client._graph.get_aspect(urn, DataProductPropertiesClass)
         if properties is None:
@@ -83,13 +75,8 @@ def _data_product_info(client: DataHubClient, urn: str) -> Optional[_DataProduct
 
 
 def _server_has_nested_data_products(client: DataHubClient, urn: str) -> bool:
-    """Whether the server's GraphQL schema has parentDataProduct (DataHub 1.8.0+).
-
-    execute_graphql drops the tagged parentDataProduct line on servers without
-    it, so the key is missing from the response there. When the response says
-    nothing either way, assume support: createDataProduct still refuses an
-    unknown input field, and that refusal is reported as an old server.
-    """
+    """When the response is inconclusive, assume support: the create call then
+    fails with an unknown-field error that is reported as an old server."""
     try:
         result = graphql_helpers.execute_graphql(
             client._graph,
@@ -106,12 +93,9 @@ def _server_has_nested_data_products(client: DataHubClient, urn: str) -> bool:
 
 
 def _is_unknown_parent_field_error(message: str) -> bool:
-    """Whether the server rejected parentDataProduct as an unknown input field.
-
-    Only a GraphQL validation error about that field means an old server. The
-    create resolver wraps every later failure (authorization, ingestion) in a
-    message that repeats the whole input, parentDataProduct included.
-    """
+    """The create resolver echoes its whole input in every later failure
+    (authorization, ingestion), so the field name alone does not mean an old
+    server; only a GraphQL validation error does."""
     if "parentDataProduct" not in message:
         return False
     if "Failed to create a new DataProduct" in message:
@@ -158,7 +142,6 @@ def _require_existing_data_product(
 
 
 def _require_entity_urns(entity_urns: List[str]) -> List[str]:
-    """The URNs stripped and de-duplicated, in the order given."""
     urns: List[str] = []
     for value in entity_urns or []:
         urn = (value or "").strip()
@@ -170,13 +153,9 @@ def _require_entity_urns(entity_urns: List[str]) -> List[str]:
 
 
 def _derived_urn(domain: str, parent: Optional[str], name: str, slot: int) -> str:
-    """The URN create_data_product tries in ``slot`` for ``name``.
-
-    The id is derived from the domain, parent and name rather than random, so a
-    repeated call finds the data product by a direct read instead of making a
-    second one. A data product made this way can later be renamed or moved while
-    keeping its id; the next slot is then tried.
-    """
+    """Derived, not random, so a retry finds the data product by a direct read;
+    GMS has no name check for data products. Later slots cover one at an earlier
+    id that was since renamed or moved."""
     key = f"{domain}/{parent or ''}/{name}" + (f"#{slot}" if slot else "")
     return f"{DATA_PRODUCT_PREFIX}{uuid.uuid5(_DATA_PRODUCT_ID_NAMESPACE, key)}"
 
@@ -184,9 +163,8 @@ def _derived_urn(domain: str, parent: Optional[str], name: str, slot: int) -> st
 def _matches(
     info: _DataProductInfo, domain: str, parent: Optional[str], name: str
 ) -> bool:
-    # A soft-deleted data product never matches: as a derived id it counts as held
-    # by something else (creating into it would leave it hidden), and as a search
-    # hit it is skipped.
+    # Never reuse a soft-deleted data product's id: the create would keep its
+    # removed status, so the new data product would stay hidden.
     return (
         not info.deleted
         and info.name == name
@@ -198,7 +176,6 @@ def _matches(
 def _find_sibling_data_product(
     client: DataHubClient, domain: str, parent: Optional[str], name: str
 ) -> Optional[str]:
-    """The URN of the data product called exactly ``name`` in ``domain`` under ``parent``."""
     try:
         result = graphql_helpers.execute_graphql(
             client._graph,
@@ -221,7 +198,7 @@ def _find_sibling_data_product(
         properties = entity.get("properties") or {}
         if properties.get("name") != name or not entity.get("urn"):
             continue
-        # The search index can lag; confirm the domain and parent on the aspects.
+        # The search index lags writes.
         info = _data_product_info(client, str(entity["urn"]))
         if info is not None and _matches(info, domain, parent, name):
             return info.urn
@@ -239,7 +216,6 @@ def _existing_data_product(urn: str, description_given: bool) -> dict:
 
 
 def _memberships(client: DataHubClient, urns: List[str]) -> Dict[str, Set[str]]:
-    """The data products each asset belongs to. Assets that do not exist are left out."""
     try:
         result = graphql_helpers.execute_graphql(
             client._graph,
@@ -266,11 +242,6 @@ def _memberships(client: DataHubClient, urns: List[str]) -> Dict[str, Set[str]]:
 
 
 def _multiple_data_products_allowed(client: DataHubClient) -> bool:
-    """Whether the server lets an asset belong to several data products.
-
-    Servers older than the multipleDataProductsPerAsset flag allow one data
-    product per asset.
-    """
     try:
         result = graphql_helpers.execute_graphql(
             client._graph,
@@ -310,30 +281,23 @@ def create_data_product(
 ) -> dict:
     """Create a data product in a domain, or return the existing one with that name.
 
-    A data product groups assets (datasets, dashboards, pipelines, ...) that are
-    published together for a purpose, and belongs to one domain. Add assets to it
-    with add_assets_to_data_product, passing the `data_product_urn` returned here.
-
-    Calling create_data_product again with the same domain, name and parent is
-    safe: it returns the same data product with created=false instead of making a
-    second one. This also holds for a data product with that name made some other
-    way, e.g. in the DataHub UI.
+    Pass the returned `data_product_urn` to add_assets_to_data_product. Safe to
+    retry: an existing data product with the same exact name, domain and parent
+    (including one made in the UI) is returned with created=false.
 
     Args:
-        domain_urn: URN of the existing domain the data product belongs to
-            (e.g. "urn:li:domain:marketing"). Create it with create_domain if needed.
-        name: The data product's display name, e.g. "Customer 360".
-        description: Optional description. Only applied when the data product is new.
-        parent_data_product_urn: Optional URN of an existing data product to nest
-            this one under. Needs a server with nested data products (DataHub 1.8.0
-            or later); older servers return an error saying so.
+        domain_urn: Existing domain it belongs to; create it with create_domain if needed.
+        name: Display name, e.g. "Customer 360".
+        description: Only applied when the data product is new.
+        parent_data_product_urn: Existing data product to nest under. Needs
+            DataHub 1.8.0 or later; older servers return an error saying so.
 
     Returns:
         Dictionary with:
         - success: True
         - data_product_urn: The data product's URN
-        - created: True when this call made the data product, false when it already existed
-        - note: Present when a description was given for a data product that already existed
+        - created: Whether this call made the data product
+        - note: Present when a description was given for an existing data product
 
     Examples:
         create_data_product(domain_urn="urn:li:domain:marketing", name="Customer 360")
@@ -377,7 +341,7 @@ def create_data_product(
             f"Create this data product in the DataHub UI, or pick another name."
         )
 
-    # A data product with this name that was not made by this tool, e.g. in the UI.
+    # Catches same-name data products with other ids, e.g. made in the UI.
     sibling = _find_sibling_data_product(client, domain, parent, product_name)
     if sibling is not None:
         return _existing_data_product(sibling, bool(description_text))
@@ -403,8 +367,7 @@ def create_data_product(
     except Exception as e:
         message = str(e)
         if _ID_TAKEN in message:
-            # An overlapping call, or an earlier call whose reply was lost, made
-            # this data product after the lookup above.
+            # A concurrent call, or an earlier one whose reply was lost.
             info = _data_product_info(client, urn)
             if info is not None and _matches(info, domain, parent, product_name):
                 return _existing_data_product(urn, bool(description_text))
@@ -421,31 +384,23 @@ def add_assets_to_data_product(
     data_product_urn: str,
     entity_urns: StrList,
 ) -> dict:
-    """Add assets to a data product.
+    """Add assets to a data product, skipping assets already in it.
 
-    Assets already in the data product are skipped and listed in `already_present`.
-
-    Whether an asset can belong to several data products depends on the server.
-    When it can, the assets are added and keep their other data products. When it
-    cannot (the default on most servers), adding an asset here takes it out of the
-    data product it was in. `replaced_existing` says which of the two ran: it is
-    true when assets were added on a server that keeps one data product per asset,
-    and false when the server allows several or nothing was added. The message
-    names any asset that was moved out of another data product.
+    If the server allows several data products per asset, assets keep their other
+    data products. Otherwise (the default on most servers) adding an asset moves it
+    out of the data product it was in; the message names any asset moved.
 
     Args:
-        data_product_urn: URN of the data product (e.g. "urn:li:dataProduct:customer-360").
-        entity_urns: URNs of the assets to add (datasets, dashboards, charts,
-            pipelines, ML models, ...).
+        data_product_urn: The data product.
+        entity_urns: Assets to add (datasets, dashboards, charts, pipelines, ...).
 
     Returns:
         Dictionary with:
         - success: True
-        - added: Asset URNs this call added
-        - already_present: Asset URNs that were already in the data product
-        - replaced_existing: True when assets were added on a server that keeps one
-          data product per asset (so they left any data product they were in);
-          false when the server allows several, or when nothing was added
+        - added: Assets this call added
+        - already_present: Assets that were already in the data product
+        - replaced_existing: True when assets were added on a server that keeps
+          one data product per asset; false otherwise or when nothing was added
         - message: What was done
 
     Examples:
@@ -469,8 +424,7 @@ def add_assets_to_data_product(
             f"The following entity URNs do not exist in DataHub: {', '.join(missing)}"
         )
 
-    # The data product's own assets list says what is in it; the relationship
-    # index can lag behind it.
+    # The relationship index can lag the data product's own assets list.
     already_present = [urn for urn in urns if urn in info.assets]
     to_add = [urn for urn in urns if urn not in info.assets]
     if not to_add:
@@ -528,21 +482,21 @@ def remove_assets_from_data_product(
     data_product_urn: str,
     entity_urns: StrList,
 ) -> dict:
-    """Remove assets from a data product.
+    """Remove assets from a data product, leaving their other data products alone.
 
-    Only membership of this data product changes: the assets and any other data
-    products they belong to are left alone. Assets that are not in this data
-    product are skipped and listed in `not_in_data_product`.
+    Assets not in the data product are skipped. On a server that keeps one data
+    product per asset, an asset that is somehow also in other data products is
+    refused, since that server can only remove it from all of them.
 
     Args:
-        data_product_urn: URN of the data product (e.g. "urn:li:dataProduct:customer-360").
-        entity_urns: URNs of the assets to remove.
+        data_product_urn: The data product.
+        entity_urns: Assets to remove.
 
     Returns:
         Dictionary with:
         - success: True
-        - removed: Asset URNs this call removed
-        - not_in_data_product: Asset URNs that were not in the data product
+        - removed: Assets this call removed
+        - not_in_data_product: Assets that were not in the data product
         - message: What was done
 
     Examples:
@@ -559,8 +513,7 @@ def remove_assets_from_data_product(
     product = info.urn
     urns = _require_entity_urns(entity_urns)
 
-    # The data product's own assets list says what is in it; the relationship
-    # index can lag behind it.
+    # The relationship index can lag the data product's own assets list.
     to_remove = [urn for urn in urns if urn in info.assets]
     not_in_data_product = [urn for urn in urns if urn not in to_remove]
     if not to_remove:
@@ -581,9 +534,7 @@ def remove_assets_from_data_product(
             mutation_input={"dataProductUrns": [product], "resourceUrns": to_remove},
         )
     else:
-        # With one data product per asset, unsetting takes each asset out of the
-        # data product it is in, which is this one. The relationship index says
-        # whether an asset is also in another data product.
+        # A null unset removes an asset from every data product it is in.
         memberships = _memberships(client, to_remove)
         others = [urn for urn in to_remove if memberships.get(urn, set()) - {product}]
         if others:
@@ -599,9 +550,8 @@ def remove_assets_from_data_product(
             operation_name="batchSetDataProduct",
             mutation_input={"dataProductUrn": None, "resourceUrns": to_remove},
         )
-        # The unset finds an asset's data products through the relationship
-        # index, which can lag, and reports success even when it found none.
-        # Check this data product's own assets list.
+        # The unset walks the lagging relationship index and returns true even
+        # when it finds no edges, so check the data product itself.
         after = _data_product_info(client, product)
         still_there = [
             urn for urn in to_remove if after is not None and urn in after.assets
