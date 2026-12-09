@@ -1,6 +1,9 @@
 """Domain management tools for DataHub MCP server."""
 
 import logging
+import uuid
+from dataclasses import dataclass
+from typing import List, Optional
 
 from datahub.sdk.main_client import DataHubClient
 
@@ -9,6 +12,21 @@ from .. import graphql_helpers
 from ..version_requirements import min_version
 
 logger = logging.getLogger(__name__)
+
+DOMAIN_PREFIX = "urn:li:domain:"
+_domains_gql = (graphql_helpers.GQL_DIR / "domains.gql").read_text()
+
+# The server's refusal of a second domain with the same name under one parent.
+_NAME_CONFLICT = "already exists in this domain"
+# The server's refusal of an id that is already taken.
+_ID_TAKEN = "already exists!"
+# Derived domain ids are UUIDv5s in this namespace (see _derived_domain_urn).
+_DOMAIN_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "urn:li:domain")
+# Derived ids create_domain tries for one name and parent.
+_DOMAIN_ID_SLOTS = 10
+# Children of one parent to compare against a name: an exact match ranks near
+# the top of a search for it.
+_NAME_MATCH_CANDIDATES = 50
 
 
 def _validate_domain_urn(client: DataHubClient, domain_urn: str) -> None:
@@ -234,3 +252,320 @@ def remove_domains(
         if isinstance(e, RuntimeError):
             raise
         raise RuntimeError(f"Error removing domain: {str(e)}") from e
+
+
+@dataclass(frozen=True)
+class _DomainPlacement:
+    """Where an existing domain sits in the domain hierarchy."""
+
+    urn: str
+    name: Optional[str]
+    # Nearest parent first; empty for a top-level domain.
+    ancestors: List[str]
+
+    @property
+    def parent(self) -> Optional[str]:
+        return self.ancestors[0] if self.ancestors else None
+
+
+def _require_domain_urn(value: Optional[str], param: str) -> str:
+    urn = (value or "").strip()
+    if not urn:
+        raise ValueError(f"{param} cannot be empty")
+    if not urn.startswith(DOMAIN_PREFIX):
+        raise ValueError(
+            f"{param} must be a domain URN ({DOMAIN_PREFIX}...), got {urn!r}. "
+            f"Use the search tool with an entity_type = domain filter to find domains."
+        )
+    return urn
+
+
+def _optional_domain_urn(value: Optional[str], param: str) -> Optional[str]:
+    if value is None or not value.strip():
+        return None
+    return _require_domain_urn(value, param)
+
+
+def _domain_placement(client: DataHubClient, urn: str) -> Optional[_DomainPlacement]:
+    """The domain's name and ancestors, or None when no domain has this URN."""
+    try:
+        result = graphql_helpers.execute_graphql(
+            client._graph,
+            query=_domains_gql,
+            variables={"urn": urn},
+            operation_name="getDomainPlacement",
+        )
+    except Exception as e:
+        raise RuntimeError(f"Failed to look up domain {urn}: {str(e)}") from e
+
+    entity = result.get("entity")
+    if not entity or entity.get("type") != "DOMAIN" or not entity.get("properties"):
+        return None
+    parents = (entity.get("parentDomains") or {}).get("domains") or []
+    return _DomainPlacement(
+        urn=entity.get("urn") or urn,
+        name=entity["properties"].get("name"),
+        ancestors=[p["urn"] for p in parents if p and p.get("urn")],
+    )
+
+
+def _derived_domain_urn(name: str, parent: Optional[str], slot: int) -> str:
+    """The URN create_domain tries in ``slot`` for the domain ``name`` under ``parent``.
+
+    The id is derived from the name and parent rather than random, so a repeated
+    call finds the domain by a direct read. The server's own check for a sibling
+    with the same name runs on the search index, which lags writes: two quick
+    calls with random ids could both pass it and make two domains.
+
+    Slot 0 is the usual id. A domain made this way can later be renamed or moved
+    while keeping its id; the next slot is then tried, so a repeated call walks
+    the same ids and stops at the same domain.
+    """
+    key = f"{parent or ''}/{name}" + (f"#{slot}" if slot else "")
+    return f"{DOMAIN_PREFIX}{uuid.uuid5(_DOMAIN_ID_NAMESPACE, key)}"
+
+
+def _find_sibling_domain(
+    client: DataHubClient, name: str, parent: Optional[str]
+) -> Optional[str]:
+    """The URN of the domain called exactly ``name`` directly under ``parent``."""
+    try:
+        result = graphql_helpers.execute_graphql(
+            client._graph,
+            query=_domains_gql,
+            variables={
+                "query": name,
+                "parentDomain": parent,
+                "count": _NAME_MATCH_CANDIDATES,
+            },
+            operation_name="findDomainsByName",
+        )
+    except Exception as e:
+        raise RuntimeError(f"Failed to search for domain {name!r}: {str(e)}") from e
+
+    for domain in (result.get("listDomains") or {}).get("domains") or []:
+        properties = (domain or {}).get("properties") or {}
+        # The server compares names exactly, so this does too.
+        if properties.get("name") == name and domain.get("urn"):
+            return str(domain["urn"])
+    return None
+
+
+def _existing_domain(urn: str, description_given: bool) -> dict:
+    response: dict = {"success": True, "domain_urn": urn, "created": False}
+    if description_given:
+        response["note"] = (
+            "The domain already existed, so the description was not applied. "
+            "Use update_description to change it."
+        )
+    return response
+
+
+def _where(parent: Optional[str]) -> str:
+    return f"under {parent}" if parent else "at the top level"
+
+
+@min_version(cloud="0.3.16", oss="1.4.0")
+def create_domain(
+    name: str,
+    description: Optional[str] = None,
+    parent_domain_urn: Optional[str] = None,
+) -> dict:
+    """Create a domain, or return the existing domain with that name under the same parent.
+
+    Domains group assets by business area (e.g. "Marketing", "Finance"). To put
+    assets in a domain that may not exist yet, call create_domain, then pass the
+    `domain_urn` it returns to set_domains.
+
+    Calling create_domain again with the same name and parent is safe: it returns
+    the same domain with created=false instead of making a second one. This also
+    holds for a domain with that name made some other way, e.g. in the DataHub UI.
+
+    Domain names are unique among the direct children of one parent (or among the
+    top-level domains) and are compared exactly: the same name under a different
+    parent is a different domain.
+
+    Args:
+        name: The domain's display name, e.g. "Marketing".
+        description: Optional description. Only applied when the domain is new.
+        parent_domain_urn: Optional URN of an existing domain to nest this one
+            under (e.g. "urn:li:domain:marketing"). Leave it out for a top-level
+            domain.
+
+    Returns:
+        Dictionary with:
+        - success: True
+        - domain_urn: The domain's URN, to pass to set_domains
+        - created: True when this call made the domain, false when it already existed
+        - note: Present when a description was given for a domain that already existed
+
+    Examples:
+        create_domain(name="Marketing", description="Campaign and customer data")
+        create_domain(name="Paid Media", parent_domain_urn="urn:li:domain:marketing")
+    """
+    client = graphql_helpers.get_datahub_client()
+
+    domain_name = (name or "").strip()
+    if not domain_name:
+        raise ValueError("name cannot be empty")
+    parent = _optional_domain_urn(parent_domain_urn, "parent_domain_urn")
+    if parent is not None and _domain_placement(client, parent) is None:
+        raise ValueError(
+            f"Parent domain does not exist in DataHub: {parent}. Use the search tool "
+            f"with an entity_type = domain filter to find existing domains."
+        )
+    description_text = (description or "").strip()
+
+    urn: Optional[str] = None
+    for slot in range(_DOMAIN_ID_SLOTS):
+        candidate = _derived_domain_urn(domain_name, parent, slot)
+        placement = _domain_placement(client, candidate)
+        if placement is None:
+            urn = candidate
+            break
+        if placement.name == domain_name and placement.parent == parent:
+            return _existing_domain(candidate, bool(description_text))
+    if urn is None:
+        raise RuntimeError(
+            f"Every id create_domain derives for {domain_name!r} {_where(parent)} is "
+            f"held by a domain that has since been renamed or moved. Create this "
+            f"domain in the DataHub UI, or pick another name."
+        )
+
+    # A domain with this name that was not made by this tool, e.g. in the UI.
+    sibling = _find_sibling_domain(client, domain_name, parent)
+    if sibling is not None:
+        return _existing_domain(sibling, bool(description_text))
+
+    domain_input: dict = {"id": urn[len(DOMAIN_PREFIX) :], "name": domain_name}
+    if description_text:
+        domain_input["description"] = description_text
+    if parent is not None:
+        domain_input["parentDomain"] = parent
+
+    try:
+        result = graphql_helpers.execute_graphql(
+            client._graph,
+            query=_domains_gql,
+            variables={"input": domain_input},
+            operation_name="createDomain",
+        )
+    except Exception as e:
+        message = str(e)
+        if _NAME_CONFLICT in message:
+            # The sibling reached the search index after the lookup above.
+            sibling = _find_sibling_domain(client, domain_name, parent)
+            if sibling is not None:
+                return _existing_domain(sibling, bool(description_text))
+            raise ValueError(
+                f"DataHub reports a domain named {domain_name!r} already exists "
+                f"{_where(parent)}, but it could not be found. Use the search tool "
+                f"with an entity_type = domain filter to find it."
+            ) from e
+        if _ID_TAKEN in message:
+            # An overlapping call, or an earlier call whose reply was lost, made
+            # this domain after the lookup above.
+            placement = _domain_placement(client, urn)
+            if (
+                placement is not None
+                and placement.name == domain_name
+                and placement.parent == parent
+            ):
+                return _existing_domain(urn, bool(description_text))
+        raise RuntimeError(f"Error creating domain: {message}") from e
+
+    return {
+        "success": True,
+        "domain_urn": str(result.get("createDomain") or urn),
+        "created": True,
+    }
+
+
+@min_version(cloud="0.3.16", oss="1.4.0")
+def move_domain(
+    domain_urn: str,
+    parent_domain_urn: Optional[str] = None,
+) -> dict:
+    """Move a domain under another domain, or to the top level.
+
+    The domain keeps its URN, its sub-domains and its assets; only its place in
+    the domain hierarchy changes. Moving a domain to where it already is succeeds
+    without changing anything.
+
+    A domain cannot be moved under itself or under one of its own sub-domains,
+    and its name must be free among the children of the new parent.
+
+    Args:
+        domain_urn: URN of the domain to move (e.g. "urn:li:domain:paid-media").
+        parent_domain_urn: URN of the domain to move it under. Leave it out to
+            make the domain a top-level domain.
+
+    Returns:
+        Dictionary with:
+        - success: True
+        - message: What was done
+
+    Examples:
+        move_domain(domain_urn="urn:li:domain:paid-media", parent_domain_urn="urn:li:domain:marketing")
+        move_domain(domain_urn="urn:li:domain:paid-media")  # to the top level
+    """
+    client = graphql_helpers.get_datahub_client()
+
+    urn = _require_domain_urn(domain_urn, "domain_urn")
+    parent = _optional_domain_urn(parent_domain_urn, "parent_domain_urn")
+
+    placement = _domain_placement(client, urn)
+    if placement is None:
+        raise ValueError(
+            f"Domain does not exist in DataHub: {urn}. Use the search tool with an "
+            f"entity_type = domain filter to find existing domains."
+        )
+
+    if parent is not None:
+        if parent == urn:
+            raise ValueError(f"A domain cannot be moved under itself: {urn}")
+        parent_placement = _domain_placement(client, parent)
+        if parent_placement is None:
+            raise ValueError(
+                f"Parent domain does not exist in DataHub: {parent}. Use the search "
+                f"tool with an entity_type = domain filter to find existing domains."
+            )
+        if urn in parent_placement.ancestors:
+            raise ValueError(
+                f"Cannot move {urn} under {parent}: {parent} is one of its own "
+                f"sub-domains. Pick a parent outside this domain's subtree, or leave "
+                f"out parent_domain_urn to move it to the top level."
+            )
+
+    if placement.parent == parent:
+        return {
+            "success": True,
+            "message": f"Domain {urn} is already {_where(parent)}; nothing changed.",
+        }
+
+    try:
+        result = graphql_helpers.execute_graphql(
+            client._graph,
+            query=_domains_gql,
+            variables={"input": {"resourceUrn": urn, "parentDomain": parent}},
+            operation_name="moveDomain",
+        )
+    except Exception as e:
+        message = str(e)
+        if "descendant" in message:
+            raise ValueError(
+                f"DataHub refused to move {urn} under {parent}: a domain cannot be "
+                f"moved under one of its own sub-domains."
+            ) from e
+        if "already exists in the destination domain" in message:
+            raise ValueError(
+                f"DataHub refused to move {urn}: a domain named {placement.name!r} "
+                f"already exists {_where(parent)}. Rename one of them first."
+            ) from e
+        raise RuntimeError(f"Error moving domain: {message}") from e
+
+    if not result.get("moveDomain", False):
+        raise RuntimeError("Failed to move domain - operation returned false")
+
+    destination = f"under {parent}" if parent else "to the top level"
+    return {"success": True, "message": f"Moved domain {urn} {destination}"}

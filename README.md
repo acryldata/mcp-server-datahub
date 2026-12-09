@@ -202,6 +202,22 @@ Add or remove ownership assignments from entities. Supports different ownership 
 
 Assign or remove domain membership for entities. Each entity can belong to one domain.
 
+`create_domain`
+
+Create a domain, optionally nested under a parent domain. Idempotent: calling it again with the same name and parent returns the existing domain (`created: false`) instead of making a duplicate.
+
+`move_domain`
+
+Move a domain under another domain or to the top level. Moving a domain to where it already is changes nothing; moving it under itself or one of its own sub-domains is refused.
+
+`create_data_product`
+
+Create a data product in a domain, optionally nested under a parent data product (DataHub 1.8.0 or later). Idempotent by domain, name and parent.
+
+`add_assets_to_data_product` / `remove_assets_from_data_product`
+
+Add assets to or remove them from a data product, skipping assets that are already (or not) in it. When the server allows an asset in only one data product, adding an asset moves it out of its previous data product, and the response says so.
+
 `update_description`
 
 Update, append to, or remove descriptions for entities or schema fields. Supports markdown formatting.

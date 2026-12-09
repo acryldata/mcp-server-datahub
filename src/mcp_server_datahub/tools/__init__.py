@@ -4,7 +4,12 @@ from .aspect_history import get_aspect_history
 from .dataset_queries import get_dataset_queries
 from .descriptions import update_description
 from .documents import grep_documents, search_documents
-from .domains import remove_domains, set_domains
+from .data_products import (
+    add_assets_to_data_product,
+    create_data_product,
+    remove_assets_from_data_product,
+)
+from .domains import create_domain, move_domain, remove_domains, set_domains
 from .entities import get_entities, list_schema_fields
 from .get_me import get_me
 from .lineage import get_lineage, get_lineage_paths_between
@@ -21,10 +26,13 @@ from .terms import (
 )
 
 __all__ = [
+    "add_assets_to_data_product",
     "add_glossary_terms",
     "add_owners",
     "add_structured_properties",
     "add_tags",
+    "create_data_product",
+    "create_domain",
     "enhanced_search",
     "get_aspect_history",
     "get_dataset_queries",
@@ -34,6 +42,8 @@ __all__ = [
     "get_me",
     "grep_documents",
     "list_schema_fields",
+    "move_domain",
+    "remove_assets_from_data_product",
     "remove_domains",
     "remove_glossary_terms",
     "remove_owners",

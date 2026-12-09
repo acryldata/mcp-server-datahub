@@ -1,0 +1,12 @@
+# Membership changes for servers that allow several data products per asset
+# (DataHub 1.7.0 and later, with multipleDataProductsPerAsset on). The server
+# refuses both while that flag is off, so they live apart from
+# data_products.gql, which must also validate on older servers.
+
+mutation batchAddToDataProducts($input: BatchSetDataProductsInput!) {
+  batchAddToDataProducts(input: $input)
+}
+
+mutation batchRemoveFromDataProducts($input: BatchSetDataProductsInput!) {
+  batchRemoveFromDataProducts(input: $input)
+}

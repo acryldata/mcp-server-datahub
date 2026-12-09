@@ -40,6 +40,13 @@ DOCUMENTS = {
     "assertion_entity.gql": ("v1.0.0", "v1.8.0"),
     # QueryProperties.customProperties arrived in v1.1.0 and is not tagged.
     "query_entity.gql": ("v1.3.0", "v1.3.0"),
+    "domains.gql": ("v1.0.0", "v1.0.0"),
+    # parentDataProduct (nested data products) arrived in v1.8.0 and is tagged.
+    "data_products.gql": ("v1.0.0", "v1.8.0"),
+    # multipleDataProductsPerAsset arrived in v1.7.0 and is tagged.
+    "data_product_settings.gql": ("v1.0.0", "v1.7.0"),
+    # Only sent when the server reports multipleDataProductsPerAsset on.
+    "data_products_multi.gql": ("v1.7.0", "v1.7.0"),
 }
 
 

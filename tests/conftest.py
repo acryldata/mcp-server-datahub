@@ -139,12 +139,14 @@ if using_oss:
     terms_module = sys.modules["mcp_server_datahub.tools.terms"]
 
     assertions_module = sys.modules["mcp_server_datahub.tools.assertions"]
+    data_products_module = sys.modules["mcp_server_datahub.tools.data_products"]
     dataset_queries_module = sys.modules["mcp_server_datahub.tools.dataset_queries"]
     entities_module = sys.modules["mcp_server_datahub.tools.entities"]
     lineage_module = sys.modules["mcp_server_datahub.tools.lineage"]
     search_module = sys.modules["mcp_server_datahub.tools.search"]
 
     tools_module.assertions = assertions_module  # type: ignore[attr-defined]
+    tools_module.data_products = data_products_module  # type: ignore[attr-defined]
     tools_module.dataset_queries = dataset_queries_module  # type: ignore[attr-defined]
     tools_module.descriptions = descriptions_module  # type: ignore[attr-defined]
     tools_module.documents = documents_module  # type: ignore[attr-defined]
@@ -160,6 +162,7 @@ if using_oss:
     tools_module.terms = terms_module  # type: ignore[attr-defined]
 
     sys.modules["datahub_integrations.mcp.tools.assertions"] = assertions_module
+    sys.modules["datahub_integrations.mcp.tools.data_products"] = data_products_module
     sys.modules["datahub_integrations.mcp.tools.dataset_queries"] = (
         dataset_queries_module
     )

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Mutation tools for domains and data products: `create_domain`, `move_domain`,
+  `create_data_product`, `add_assets_to_data_product` and
+  `remove_assets_from_data_product`. Creation is idempotent: ids are derived from
+  the name and parent (and domain, for data products), and an existing domain or
+  data product with the same name in the same place is returned with
+  `created: false`. Adding assets uses `batchAddToDataProducts` when the server
+  reports `multipleDataProductsPerAsset`, and `batchSetDataProduct` otherwise
+  (which moves the asset out of its previous data product). `replaced_existing`
+  says which ran: true when assets were added through `batchSetDataProduct`. Nested data products need DataHub 1.8.0 or later; older
+  servers get a clear error.
 - `get_entities` returns assertion run values and more definitions. Each run in
   `runEvents` carries `rowCount`, `missingCount`, `unexpectedCount`, `error` (with
   its `properties`, where OSS servers put the message) and `severity`, and the

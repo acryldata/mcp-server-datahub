@@ -1,0 +1,89 @@
+# Data product lookups and writes that work on every supported server.
+# Nested data products (parentDataProduct) arrived in DataHub 1.8.0: on older
+# servers execute_graphql drops the tagged lines, and callers read the missing
+# key as "this server has no nested data products".
+
+# `entity` is null when no data product has this URN.
+query getDataProduct($urn: String!) {
+  entity(urn: $urn) {
+    urn
+    type
+    ... on DataProduct {
+      properties {
+        name
+        parentDataProduct { urn }  #[NEWER_GMS]
+      }
+      domain {
+        domain {
+          urn
+        }
+      }
+    }
+  }
+}
+
+# Data products in one domain whose name matches $query. Search is fuzzy: the
+# caller compares the names it returns.
+query findDataProducts($query: String!, $domainUrn: String!, $count: Int!) {
+  searchAcrossEntities(
+    input: {
+      types: [DATA_PRODUCT]
+      query: $query
+      start: 0
+      count: $count
+      orFilters: [{ and: [{ field: "domains", values: [$domainUrn] }] }]
+    }
+  ) {
+    searchResults {
+      entity {
+        urn
+        ... on DataProduct {
+          properties {
+            name
+            parentDataProduct { urn }  #[NEWER_GMS]
+          }
+          domain {
+            domain {
+              urn
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+# The data products each asset belongs to. `entities` holds null for a URN that
+# does not exist.
+query getDataProductMemberships($urns: [String!]!) {
+  entities(urns: $urns) {
+    urn
+    relationships(
+      input: {
+        types: ["DataProductContains"]
+        direction: INCOMING
+        start: 0
+        count: 100
+      }
+    ) {
+      relationships {
+        entity {
+          urn
+        }
+      }
+    }
+  }
+}
+
+mutation createDataProduct($input: CreateDataProductInput!) {
+  createDataProduct(input: $input) {
+    urn
+  }
+}
+
+# Adds the assets to the data product. Unless the server allows several data
+# products per asset, this also takes them out of any other data product. A
+# null dataProductUrn takes the assets out of every data product.
+mutation batchSetDataProduct($input: BatchSetDataProductInput!) {
+  batchSetDataProduct(input: $input)
+}

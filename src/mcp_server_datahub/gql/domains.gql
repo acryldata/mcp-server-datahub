@@ -1,0 +1,45 @@
+# Domain lookups and writes used by create_domain and move_domain.
+# Every operation here exists on DataHub 1.0.0 and later.
+
+# The domain's name and its ancestors, nearest parent first. `entity` is null
+# when no domain has this URN.
+query getDomainPlacement($urn: String!) {
+  entity(urn: $urn) {
+    urn
+    type
+    ... on Domain {
+      properties {
+        name
+      }
+      parentDomains {
+        domains {
+          urn
+        }
+      }
+    }
+  }
+}
+
+# Lists only the direct children of $parentDomain (the top-level domains when it
+# is null). Search is fuzzy: the caller compares the names it returns.
+query findDomainsByName($query: String!, $parentDomain: String, $count: Int!) {
+  listDomains(
+    input: { query: $query, parentDomain: $parentDomain, start: 0, count: $count }
+  ) {
+    domains {
+      urn
+      properties {
+        name
+      }
+    }
+  }
+}
+
+mutation createDomain($input: CreateDomainInput!) {
+  createDomain(input: $input)
+}
+
+# A null parentDomain moves the domain to the top level.
+mutation moveDomain($input: MoveDomainInput!) {
+  moveDomain(input: $input)
+}

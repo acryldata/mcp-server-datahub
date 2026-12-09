@@ -71,7 +71,12 @@ from .tools.aspect_history import get_aspect_history
 from .tools.dataset_queries import get_dataset_queries
 from .tools.descriptions import update_description
 from .tools.documents import grep_documents, search_documents
-from .tools.domains import remove_domains, set_domains
+from .tools.data_products import (
+    add_assets_to_data_product,
+    create_data_product,
+    remove_assets_from_data_product,
+)
+from .tools.domains import create_domain, move_domain, remove_domains, set_domains
 from .tools.entities import get_entities, list_schema_fields
 from .tools.get_me import get_me
 from .tools.lineage import (  # noqa: F401 (re-exported for backward compat)
@@ -264,6 +269,30 @@ def register_mutation_tools(mcp_instance: FastMCP, is_oss: bool = False) -> None
     )
     _register_tool(
         mcp_instance, "remove_domains", remove_domains, tags={ToolType.MUTATION.value}
+    )
+    _register_tool(
+        mcp_instance, "create_domain", create_domain, tags={ToolType.MUTATION.value}
+    )
+    _register_tool(
+        mcp_instance, "move_domain", move_domain, tags={ToolType.MUTATION.value}
+    )
+    _register_tool(
+        mcp_instance,
+        "create_data_product",
+        create_data_product,
+        tags={ToolType.MUTATION.value},
+    )
+    _register_tool(
+        mcp_instance,
+        "add_assets_to_data_product",
+        add_assets_to_data_product,
+        tags={ToolType.MUTATION.value},
+    )
+    _register_tool(
+        mcp_instance,
+        "remove_assets_from_data_product",
+        remove_assets_from_data_product,
+        tags={ToolType.MUTATION.value},
     )
     _register_tool(
         mcp_instance,
