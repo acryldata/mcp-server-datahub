@@ -24,13 +24,9 @@ _data_products_multi_gql = (
     graphql_helpers.GQL_DIR / "data_products_multi.gql"
 ).read_text()
 
-# GMS reports a taken id as error text only.
 _ID_TAKEN = "already exists!"
-# Same namespace and key as DataHub Core's create_data_product, so each server
-# finds data products the other made.
 _DATA_PRODUCT_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "urn:li:dataProduct")
 _DATA_PRODUCT_ID_SLOTS = 10
-# An exact name match ranks near the top of a search for it.
 _NAME_MATCH_CANDIDATES = 50
 _FIND_DATA_PRODUCTS = (
     "Use the search tool with an entity_type = dataProduct filter to find data "
@@ -45,9 +41,6 @@ _NO_NESTED_DATA_PRODUCTS = (
 
 @dataclass(frozen=True)
 class _DataProductInfo:
-    """From the aspects, because GraphQL's resolved entities and the search and
-    relationship indexes can omit or lag what the data product actually holds."""
-
     urn: str
     name: Optional[str]
     domain: Optional[str]
@@ -75,8 +68,6 @@ def _data_product_info(client: DataHubClient, urn: str) -> Optional[_DataProduct
 
 
 def _server_has_nested_data_products(client: DataHubClient, urn: str) -> bool:
-    """When the response is inconclusive, assume support: the create call then
-    fails with an unknown-field error that is reported as an old server."""
     try:
         result = graphql_helpers.execute_graphql(
             client._graph,
@@ -93,9 +84,6 @@ def _server_has_nested_data_products(client: DataHubClient, urn: str) -> bool:
 
 
 def _is_unknown_parent_field_error(message: str) -> bool:
-    """The create resolver echoes its whole input in every later failure
-    (authorization, ingestion), so the field name alone does not mean an old
-    server; only a GraphQL validation error does."""
     if "parentDataProduct" not in message:
         return False
     if "Failed to create a new DataProduct" in message:
@@ -153,9 +141,6 @@ def _require_entity_urns(entity_urns: List[str]) -> List[str]:
 
 
 def _derived_urn(domain: str, parent: Optional[str], name: str, slot: int) -> str:
-    """Derived, not random, so a retry finds the data product by a direct read;
-    GMS has no name check for data products. Later slots cover one at an earlier
-    id that was since renamed or moved."""
     key = f"{domain}/{parent or ''}/{name}" + (f"#{slot}" if slot else "")
     return f"{DATA_PRODUCT_PREFIX}{uuid.uuid5(_DATA_PRODUCT_ID_NAMESPACE, key)}"
 
@@ -163,8 +148,6 @@ def _derived_urn(domain: str, parent: Optional[str], name: str, slot: int) -> st
 def _matches(
     info: _DataProductInfo, domain: str, parent: Optional[str], name: str
 ) -> bool:
-    # Never reuse a soft-deleted data product's id: the create would keep its
-    # removed status, so the new data product would stay hidden.
     return (
         not info.deleted
         and info.name == name
@@ -198,7 +181,6 @@ def _find_sibling_data_product(
         properties = entity.get("properties") or {}
         if properties.get("name") != name or not entity.get("urn"):
             continue
-        # The search index lags writes.
         info = _data_product_info(client, str(entity["urn"]))
         if info is not None and _matches(info, domain, parent, name):
             return info.urn
@@ -341,7 +323,6 @@ def create_data_product(
             f"Create this data product in the DataHub UI, or pick another name."
         )
 
-    # Catches same-name data products with other ids, e.g. made in the UI.
     sibling = _find_sibling_data_product(client, domain, parent, product_name)
     if sibling is not None:
         return _existing_data_product(sibling, bool(description_text))
@@ -367,7 +348,6 @@ def create_data_product(
     except Exception as e:
         message = str(e)
         if _ID_TAKEN in message:
-            # A concurrent call, or an earlier one whose reply was lost.
             info = _data_product_info(client, urn)
             if info is not None and _matches(info, domain, parent, product_name):
                 return _existing_data_product(urn, bool(description_text))
@@ -424,7 +404,6 @@ def add_assets_to_data_product(
             f"The following entity URNs do not exist in DataHub: {', '.join(missing)}"
         )
 
-    # The relationship index can lag the data product's own assets list.
     already_present = [urn for urn in urns if urn in info.assets]
     to_add = [urn for urn in urns if urn not in info.assets]
     if not to_add:
@@ -513,7 +492,6 @@ def remove_assets_from_data_product(
     product = info.urn
     urns = _require_entity_urns(entity_urns)
 
-    # The relationship index can lag the data product's own assets list.
     to_remove = [urn for urn in urns if urn in info.assets]
     not_in_data_product = [urn for urn in urns if urn not in to_remove]
     if not to_remove:
@@ -534,7 +512,7 @@ def remove_assets_from_data_product(
             mutation_input={"dataProductUrns": [product], "resourceUrns": to_remove},
         )
     else:
-        # A null unset removes an asset from every data product it is in.
+        # A null unset drops assets from every data product, not just this one.
         memberships = _memberships(client, to_remove)
         others = [urn for urn in to_remove if memberships.get(urn, set()) - {product}]
         if others:
@@ -550,8 +528,7 @@ def remove_assets_from_data_product(
             operation_name="batchSetDataProduct",
             mutation_input={"dataProductUrn": None, "resourceUrns": to_remove},
         )
-        # The unset walks the lagging relationship index and returns true even
-        # when it finds no edges, so check the data product itself.
+        # The unset uses lagging index edges and returns true even if nothing changed.
         after = _data_product_info(client, product)
         still_there = [
             urn for urn in to_remove if after is not None and urn in after.assets

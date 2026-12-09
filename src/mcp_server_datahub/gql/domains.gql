@@ -1,6 +1,3 @@
-# All operations exist on DataHub 1.0.0 and later.
-
-# Search is fuzzy, so callers compare names exactly.
 query findDomainsByName($query: String!, $parentDomain: String, $count: Int!) {
   listDomains(
     input: { query: $query, parentDomain: $parentDomain, start: 0, count: $count }

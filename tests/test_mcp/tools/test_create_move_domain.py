@@ -1,5 +1,3 @@
-"""Tests for the create_domain and move_domain tools."""
-
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 from unittest.mock import MagicMock, patch
 
@@ -74,22 +72,14 @@ def _run(fake: FakeGraph, fn: Callable, **kwargs: Any) -> Any:
         return fn(**kwargs)
 
 
-def _domain(
-    urn: str, name: str, ancestors: Optional[List[str]] = None
-) -> DomainPropertiesClass:
-    """The aspect stores only the direct parent, so only ancestors[0] is used."""
-    return DomainPropertiesClass(
-        name=name, parentDomain=ancestors[0] if ancestors else None
-    )
+def _domain(urn: str, name: str, parent: Optional[str] = None) -> DomainPropertiesClass:
+    return DomainPropertiesClass(name=name, parentDomain=parent)
 
 
 def _placements(
     domains: Dict[str, DomainPropertiesClass],
 ) -> Callable[[str], Optional[DomainPropertiesClass]]:
     return lambda urn: domains.get(urn)
-
-
-# create_domain
 
 
 def test_derived_domain_urn_is_stable_and_depends_on_parent():
@@ -234,7 +224,7 @@ def test_create_domain_same_name_under_other_parent_is_not_reused():
     fake = FakeGraph(
         {
             "domainProperties": _placements(
-                {slot0: _domain(slot0, "Marketing", ["urn:li:domain:moved-under"])}
+                {slot0: _domain(slot0, "Marketing", "urn:li:domain:moved-under")}
             ),
             "findDomainsByName": {"listDomains": {"domains": []}},
             "createDomain": {"createDomain": slot1},
@@ -327,8 +317,6 @@ def test_create_domain_input_validation(kwargs, match):
     assert fake.calls == []
 
 
-# move_domain
-
 CHILD = "urn:li:domain:child"
 OLD_PARENT = "urn:li:domain:old-parent"
 NEW_PARENT = "urn:li:domain:new-parent"
@@ -339,7 +327,7 @@ def test_move_domain_under_parent():
         {
             "domainProperties": _placements(
                 {
-                    CHILD: _domain(CHILD, "Child", [OLD_PARENT]),
+                    CHILD: _domain(CHILD, "Child", OLD_PARENT),
                     NEW_PARENT: _domain(NEW_PARENT, "New"),
                 }
             ),
@@ -360,7 +348,7 @@ def test_move_domain_to_top_level():
     fake = FakeGraph(
         {
             "domainProperties": _placements(
-                {CHILD: _domain(CHILD, "Child", [OLD_PARENT])}
+                {CHILD: _domain(CHILD, "Child", OLD_PARENT)}
             ),
             "moveDomain": {"moveDomain": True},
         }
@@ -373,11 +361,11 @@ def test_move_domain_to_top_level():
 
 
 @pytest.mark.parametrize(
-    ("ancestors", "parent"),
-    [([OLD_PARENT], OLD_PARENT), ([], None)],
+    "parent",
+    [OLD_PARENT, None],
 )
-def test_move_domain_already_there_is_noop(ancestors, parent):
-    domains = {CHILD: _domain(CHILD, "Child", ancestors)}
+def test_move_domain_already_there_is_noop(parent):
+    domains = {CHILD: _domain(CHILD, "Child", parent)}
     if parent:
         domains[parent] = _domain(parent, "Parent")
     fake = FakeGraph({"domainProperties": _placements(domains)})
@@ -395,8 +383,8 @@ def test_move_domain_under_own_descendant_is_refused():
         {
             "domainProperties": _placements(
                 {
-                    CHILD: _domain(CHILD, "Child", [OLD_PARENT]),
-                    grandchild: _domain(grandchild, "Grandchild", [CHILD, OLD_PARENT]),
+                    CHILD: _domain(CHILD, "Child", OLD_PARENT),
+                    grandchild: _domain(grandchild, "Grandchild", CHILD),
                 }
             )
         }
@@ -464,7 +452,7 @@ def test_move_domain_returns_false():
     fake = FakeGraph(
         {
             "domainProperties": _placements(
-                {CHILD: _domain(CHILD, "Child", [OLD_PARENT])}
+                {CHILD: _domain(CHILD, "Child", OLD_PARENT)}
             ),
             "moveDomain": {"moveDomain": False},
         }
@@ -474,12 +462,11 @@ def test_move_domain_returns_false():
 
 
 def test_move_domain_reads_parent_from_aspect_not_graphql():
-    """GraphQL parentDomains would drop a parent the caller cannot view."""
     hidden_parent = "urn:li:domain:hidden"
     fake = FakeGraph(
         {
             "domainProperties": _placements(
-                {CHILD: _domain(CHILD, "Child", [hidden_parent])}
+                {CHILD: _domain(CHILD, "Child", hidden_parent)}
             ),
             "moveDomain": {"moveDomain": True},
         }
@@ -498,9 +485,9 @@ def test_move_domain_descendant_check_walks_aspects():
         {
             "domainProperties": _placements(
                 {
-                    CHILD: _domain(CHILD, "Child", [OLD_PARENT]),
-                    mid: _domain(mid, "Mid", [CHILD]),
-                    leaf: _domain(leaf, "Leaf", [mid]),
+                    CHILD: _domain(CHILD, "Child", OLD_PARENT),
+                    mid: _domain(mid, "Mid", CHILD),
+                    leaf: _domain(leaf, "Leaf", mid),
                     OLD_PARENT: _domain(OLD_PARENT, "Old"),
                 }
             )
@@ -521,8 +508,8 @@ def test_move_domain_descendant_walk_stops_on_cycle():
             "domainProperties": _placements(
                 {
                     CHILD: _domain(CHILD, "Child"),
-                    a: _domain(a, "A", [b]),
-                    b: _domain(b, "B", [a]),
+                    a: _domain(a, "A", b),
+                    b: _domain(b, "B", a),
                 }
             ),
             "moveDomain": {"moveDomain": True},
@@ -533,9 +520,6 @@ def test_move_domain_descendant_walk_stops_on_cycle():
 
     assert result["success"] is True
     assert fake.variables_of("moveDomain")["input"]["parentDomain"] == a
-
-
-# Soft delete keeps the other aspects; only status marks the domain removed.
 
 
 def test_create_domain_skips_soft_deleted_domain_at_derived_id():
@@ -594,11 +578,7 @@ def test_create_domain_rejects_soft_deleted_parent():
 
 def test_move_domain_rejects_soft_deleted_domain():
     fake = FakeGraph(
-        {
-            "domainProperties": _placements(
-                {CHILD: _domain(CHILD, "Child", [OLD_PARENT])}
-            )
-        },
+        {"domainProperties": _placements({CHILD: _domain(CHILD, "Child", OLD_PARENT)})},
         deleted=[CHILD],
     )
 
@@ -630,8 +610,8 @@ def test_move_domain_ancestor_walk_stops_at_soft_deleted_ancestor():
             "domainProperties": _placements(
                 {
                     CHILD: _domain(CHILD, "Child"),
-                    target: _domain(target, "Target", [deleted_mid]),
-                    deleted_mid: _domain(deleted_mid, "Mid", [CHILD]),
+                    target: _domain(target, "Target", deleted_mid),
+                    deleted_mid: _domain(deleted_mid, "Mid", CHILD),
                 }
             ),
             "moveDomain": {"moveDomain": True},

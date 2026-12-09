@@ -17,16 +17,12 @@ logger = logging.getLogger(__name__)
 DOMAIN_PREFIX = "urn:li:domain:"
 _domains_gql = (graphql_helpers.GQL_DIR / "domains.gql").read_text()
 
-# GMS reports these as error text only.
 _NAME_CONFLICT = "already exists in this domain"
 _ID_TAKEN = "already exists!"
-# Same namespace and key as DataHub Core's create_domain, so each server finds
-# domains the other made.
+# Must match DataHub Core's ids so each server finds domains the other made.
 _DOMAIN_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "urn:li:domain")
 _DOMAIN_ID_SLOTS = 10
-# An exact name match ranks near the top of a search for it.
 _NAME_MATCH_CANDIDATES = 50
-# Bounds the ancestor walk if the stored hierarchy is corrupt.
 _MAX_DOMAIN_DEPTH = 100
 
 
@@ -282,7 +278,6 @@ def _optional_domain_urn(value: Optional[str], param: str) -> Optional[str]:
 
 
 def is_soft_deleted(client: DataHubClient, urn: str) -> bool:
-    """Soft delete keeps an entity's other aspects, so only status tells it apart."""
     try:
         status = client._graph.get_aspect(urn, StatusClass)
     except Exception as e:
@@ -291,8 +286,7 @@ def is_soft_deleted(client: DataHubClient, urn: str) -> bool:
 
 
 def _domain_placement(client: DataHubClient, urn: str) -> Optional[_DomainPlacement]:
-    """Read from the aspect because GraphQL parentDomains drops parents the
-    caller cannot view, making a nested domain look top-level."""
+    # Not GraphQL parentDomains: it drops parents the caller cannot view.
     try:
         properties = client._graph.get_aspect(urn, DomainPropertiesClass)
     except Exception as e:
@@ -342,9 +336,6 @@ def _domain_ancestors(client: DataHubClient, placement: _DomainPlacement) -> Lis
 
 
 def _derived_domain_urn(name: str, parent: Optional[str], slot: int) -> str:
-    """Derived, not random: GMS's sibling-name check runs on the lagging search
-    index, so two quick calls with random ids could both make the domain. Later
-    slots cover a domain at an earlier id that was since renamed or moved."""
     key = f"{parent or ''}/{name}" + (f"#{slot}" if slot else "")
     return f"{DOMAIN_PREFIX}{uuid.uuid5(_DOMAIN_ID_NAMESPACE, key)}"
 
@@ -368,7 +359,6 @@ def _find_sibling_domain(
 
     for domain in (result.get("listDomains") or {}).get("domains") or []:
         properties = (domain or {}).get("properties") or {}
-        # GMS compares names exactly; the index can still list deleted domains.
         if (
             properties.get("name") == name
             and domain.get("urn")
@@ -438,8 +428,7 @@ def create_domain(
         if placement is None:
             urn = candidate
             break
-        # Never reuse a soft-deleted domain's id: the create would keep its
-        # removed status, so the new domain would stay hidden.
+        # Never create into a soft-deleted id: it would stay hidden as removed.
         if (
             not placement.deleted
             and placement.name == domain_name
@@ -453,7 +442,6 @@ def create_domain(
             f"domain in the DataHub UI, or pick another name."
         )
 
-    # Catches same-name domains with other ids, e.g. made in the UI.
     sibling = _find_sibling_domain(client, domain_name, parent)
     if sibling is not None:
         return _existing_domain(sibling, bool(description_text))
@@ -474,7 +462,6 @@ def create_domain(
     except Exception as e:
         message = str(e)
         if _NAME_CONFLICT in message:
-            # The search index lagged behind GMS's check; look again.
             sibling = _find_sibling_domain(client, domain_name, parent)
             if sibling is not None:
                 return _existing_domain(sibling, bool(description_text))
@@ -484,7 +471,6 @@ def create_domain(
                 f"with an entity_type = domain filter to find it."
             ) from e
         if _ID_TAKEN in message:
-            # A concurrent call, or an earlier one whose reply was lost.
             placement = _domain_placement(client, urn)
             if (
                 placement is not None

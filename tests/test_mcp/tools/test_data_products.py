@@ -1,5 +1,3 @@
-"""Tests for the data product tools."""
-
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 from unittest.mock import MagicMock, patch
 
@@ -140,9 +138,6 @@ def _hits(*hits: tuple) -> dict:
 
 
 def _probe(nested_supported: bool) -> Callable[[str, dict], dict]:
-    """A server without nested data products rejects the tagged field, and
-    execute_graphql retries without it."""
-
     def handler(query: str, variables: dict) -> dict:
         tagged_line_sent = any(
             "parentDataProduct" in line and not line.lstrip().startswith("#")
@@ -200,7 +195,6 @@ def _settings(multiple: bool) -> dict:
 
 
 def _settings_on_server_without_flag(query: str, variables: dict) -> dict:
-    """Servers before 1.7.0 reject the flag field; only the fallback works."""
     active = [
         line
         for line in query.splitlines()
@@ -213,9 +207,6 @@ def _settings_on_server_without_flag(query: str, variables: dict) -> dict:
             "in type 'FeatureFlagsConfig' is undefined"
         )
     return {"appConfig": {"featureFlags": {"readOnlyModeEnabled": False}}}
-
-
-# create_data_product
 
 
 def test_derived_urn_is_stable_and_scoped():
@@ -306,7 +297,6 @@ def test_create_data_product_returns_sibling_with_other_id():
 
 
 def test_create_data_product_search_hit_confirmed_on_aspects():
-    """The search index still lists it under the old domain."""
     urn = _derived_urn(DOMAIN, None, "Customer 360", 0)
     moved = "urn:li:dataProduct:moved-away"
     fake = FakeGraph(
@@ -398,7 +388,6 @@ def test_create_data_product_unknown_parent_field_means_old_server():
 @pytest.mark.parametrize(
     "error",
     [
-        # The resolver echoes its whole input in any post-validation failure.
         "Failed to create a new DataProduct from input {id=x, properties="
         "{name=Child, parentDataProduct=urn:li:dataProduct:parent}}",
         "Unauthorized to perform this action. Please contact your DataHub "
@@ -421,7 +410,6 @@ def test_create_data_product_other_errors_mentioning_parent_are_surfaced(error):
 
 def test_create_data_product_id_taken_returns_it():
     urn = _derived_urn(DOMAIN, None, "Customer 360", 0)
-    # An overlapping call makes it between our read and our create.
     current: List[Optional[Product]] = [None]
 
     def created_late() -> Optional[Product]:
@@ -489,9 +477,6 @@ def test_create_data_product_input_validation(kwargs, match):
     assert fake.calls == []
 
 
-# add_assets_to_data_product
-
-
 def _membership_fake(
     members: Dict[str, List[str]],
     settings: Handler,
@@ -499,8 +484,6 @@ def _membership_fake(
     product: Any = None,
     **mutations: Handler,
 ) -> FakeGraph:
-    """``members`` mimics the relationship index, which can disagree with the
-    data product's own ``assets``."""
     return FakeGraph(
         {
             "getDataProductMemberships": _memberships(members),
@@ -537,7 +520,6 @@ def test_add_assets_with_multiple_data_products_allowed():
 
 
 def test_add_assets_already_present_comes_from_the_products_own_assets():
-    """The relationship index has no edge for DS_A yet."""
     fake = _membership_fake({DS_A: []}, _settings(True), assets=[DS_A])
 
     result = _run(
@@ -701,9 +683,6 @@ def test_add_assets_mutation_returning_false_raises():
         )
 
 
-# remove_assets_from_data_product
-
-
 def test_remove_assets_with_multiple_data_products_allowed():
     fake = _membership_fake(
         {DS_A: [PRODUCT, OTHER_PRODUCT], DS_B: [OTHER_PRODUCT]},
@@ -729,7 +708,6 @@ def test_remove_assets_with_multiple_data_products_allowed():
 
 
 def _product_emptied_by_unset(assets: List[str], removable: List[str]) -> tuple:
-    """The unset only removes assets it finds edges for, but always returns true."""
     state = {"assets": list(assets)}
 
     def unset(query: str, variables: dict) -> dict:
@@ -766,7 +744,6 @@ def test_remove_assets_with_one_data_product_per_asset_unsets():
 
 
 def test_remove_assets_membership_comes_from_the_products_own_assets():
-    """The relationship index has no edge for DS_A yet."""
     fake = _membership_fake(
         {DS_A: []},
         _settings(True),
@@ -786,7 +763,6 @@ def test_remove_assets_membership_comes_from_the_products_own_assets():
 
 
 def test_remove_assets_single_mode_reports_assets_the_unset_missed():
-    """DS_B has no edge yet, so the unset misses it but still returns true."""
     product, unset = _product_emptied_by_unset([DS_A, DS_B], removable=[DS_A])
     fake = _membership_fake(
         {DS_A: [PRODUCT], DS_B: []},
@@ -839,9 +815,6 @@ def test_remove_assets_none_in_data_product_changes_nothing():
     assert result["removed"] == []
     assert result["not_in_data_product"] == [DS_A]
     assert fake.ops() == []
-
-
-# Soft delete keeps the other aspects; only status marks the entity removed.
 
 
 def test_create_data_product_skips_soft_deleted_product_at_derived_id():

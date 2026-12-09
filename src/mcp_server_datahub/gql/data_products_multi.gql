@@ -1,7 +1,4 @@
-# DataHub 1.7.0+, and refused unless multipleDataProductsPerAsset is on. Kept
-# apart from data_products.gql because GMS validates a whole document, which
-# must also pass on older servers.
-
+# Separate from data_products.gql: GMS validates whole documents (1.7.0+ only).
 mutation batchAddToDataProducts($input: BatchSetDataProductsInput!) {
   batchAddToDataProducts(input: $input)
 }

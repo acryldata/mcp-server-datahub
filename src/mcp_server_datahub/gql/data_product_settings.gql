@@ -1,7 +1,3 @@
-# multipleDataProductsPerAsset arrived in DataHub 1.7.0; older servers get the
-# fallback without it, meaning one data product per asset. It has its own file
-# so that fallback cannot drop it on servers that only lack parentDataProduct.
-# readOnlyModeEnabled keeps the fallback selection non-empty.
 query getDataProductSettings {
   appConfig {
     featureFlags {
