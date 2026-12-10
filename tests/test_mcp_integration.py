@@ -9,18 +9,30 @@ import contextlib
 import json
 import os
 import socket
+import uuid
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Iterable, Type, TypeVar
 
 import httpx
 import pytest
 from datahub.sdk.main_client import DataHubClient
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.client.transports import StreamableHttpTransport
 from mcp.types import TextContent
 from loguru import logger
 from mcp_server_datahub._telemetry import TelemetryMiddleware
-from mcp_server_datahub.mcp_server import mcp, register_all_tools, with_datahub_client
+from datahub.emitter.mcp import MetadataChangeProposalWrapper
+from datahub.metadata.schema_classes import (
+    DataProductPropertiesClass,
+    DatasetPropertiesClass,
+    DomainPropertiesClass,
+)
+from mcp_server_datahub.mcp_server import (
+    mcp,
+    register_all_tools,
+    register_mutation_tools,
+    with_datahub_client,
+)
 from mcp_server_datahub.version_requirements import (
     TOOL_VERSION_REQUIREMENTS,
     _is_tool_compatible,
@@ -1265,3 +1277,175 @@ async def test_get_aspect_history_against_a_multi_version_aspect(
 
     versions = [entry["version"] for entry in item["history"]]
     assert versions == sorted(versions, reverse=True)
+
+
+_DOMAIN_AND_DATA_PRODUCT_TOOLS = (
+    "create_domain",
+    "move_domain",
+    "create_data_product",
+    "add_assets_to_data_product",
+    "remove_assets_from_data_product",
+)
+
+
+@pytest.fixture
+async def write_mcp_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncGenerator[Client, None]:
+    monkeypatch.setenv("TOOLS_IS_MUTATION_ENABLED", "true")
+    server: FastMCP = FastMCP[None](name="datahub-write-tools")
+    register_mutation_tools(server)
+    async with Client(server) as client:
+        yield client
+
+
+def _require_tools_supported(client: DataHubClient, names: Iterable[str]) -> None:
+    config = client._graph.server_config
+    is_cloud = config.is_datahub_cloud
+    server_version = config.parsed_version or (0, 0, 0, 0)
+    for name in names:
+        req = TOOL_VERSION_REQUIREMENTS.get(name)
+        if req is not None and not _is_tool_compatible(req, is_cloud, server_version):
+            pytest.skip(f"{name} is not offered on server version {server_version}")
+
+
+async def _call(client: Client, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+    return _tool_result_data(await client.call_tool(tool, args))
+
+
+async def _remove_assets(
+    client: Client, data_product_urn: str, entity_urns: list[str]
+) -> dict[str, Any]:
+    for _ in range(10):
+        try:
+            return await _call(
+                client,
+                "remove_assets_from_data_product",
+                {"data_product_urn": data_product_urn, "entity_urns": entity_urns},
+            )
+        except Exception as e:
+            if "again is safe" not in str(e):
+                raise
+            await asyncio.sleep(2)
+    pytest.fail(f"{entity_urns} stayed in {data_product_urn}")
+
+
+@pytest.mark.anyio
+async def test_domain_and_data_product_write_tools(write_mcp_client: Client) -> None:
+    _require_disposable_instance()
+    client = DataHubClient.from_env()
+    _require_tools_supported(client, _DOMAIN_AND_DATA_PRODUCT_TOOLS)
+    graph = client._graph
+
+    run_id = uuid.uuid4().hex[:8]
+    dataset_urn = (
+        f"urn:li:dataset:(urn:li:dataPlatform:hive,mcp-it-{run_id}-dataset,PROD)"
+    )
+    created: list[str] = []
+    try:
+        graph.emit(
+            MetadataChangeProposalWrapper(
+                entityUrn=dataset_urn,
+                aspect=DatasetPropertiesClass(name=f"mcp-it-{run_id}-dataset"),
+            )
+        )
+        created.append(dataset_urn)
+
+        parent = await _call(
+            write_mcp_client, "create_domain", {"name": f"mcp-it-{run_id}-parent"}
+        )
+        assert parent["created"] is True
+        created.append(parent["domain_urn"])
+        again = await _call(
+            write_mcp_client, "create_domain", {"name": f"mcp-it-{run_id}-parent"}
+        )
+        assert again["created"] is False
+        assert again["domain_urn"] == parent["domain_urn"]
+
+        child = await _call(
+            write_mcp_client, "create_domain", {"name": f"mcp-it-{run_id}-child"}
+        )
+        assert child["created"] is True
+        created.append(child["domain_urn"])
+
+        product = await _call(
+            write_mcp_client,
+            "create_data_product",
+            {"domain_urn": parent["domain_urn"], "name": f"mcp-it-{run_id}-product"},
+        )
+        assert product["created"] is True
+        product_urn = product["data_product_urn"]
+        created.append(product_urn)
+        product_again = await _call(
+            write_mcp_client,
+            "create_data_product",
+            {"domain_urn": parent["domain_urn"], "name": f"mcp-it-{run_id}-product"},
+        )
+        assert product_again["created"] is False
+        assert product_again["data_product_urn"] == product_urn
+
+        added = await _call(
+            write_mcp_client,
+            "add_assets_to_data_product",
+            {"data_product_urn": product_urn, "entity_urns": [dataset_urn]},
+        )
+        assert added["added"] == [dataset_urn]
+        assert added["already_present"] == []
+        assert added["replaced_existing"] == (
+            "one data product per asset" in added["message"]
+        )
+        properties = graph.get_aspect(product_urn, DataProductPropertiesClass)
+        assert properties is not None
+        assert [a.destinationUrn for a in properties.assets or []] == [dataset_urn]
+
+        added_again = await _call(
+            write_mcp_client,
+            "add_assets_to_data_product",
+            {"data_product_urn": product_urn, "entity_urns": [dataset_urn]},
+        )
+        assert added_again["added"] == []
+        assert added_again["already_present"] == [dataset_urn]
+        assert added_again["replaced_existing"] is False
+
+        removed = await _remove_assets(write_mcp_client, product_urn, [dataset_urn])
+        assert removed["removed"] == [dataset_urn]
+        properties = graph.get_aspect(product_urn, DataProductPropertiesClass)
+        assert properties is not None
+        assert not properties.assets
+
+        removed_again = await _remove_assets(
+            write_mcp_client, product_urn, [dataset_urn]
+        )
+        assert removed_again["removed"] == []
+        assert removed_again["not_in_data_product"] == [dataset_urn]
+
+        await _call(
+            write_mcp_client,
+            "move_domain",
+            {
+                "domain_urn": child["domain_urn"],
+                "parent_domain_urn": parent["domain_urn"],
+            },
+        )
+        moved = graph.get_aspect(child["domain_urn"], DomainPropertiesClass)
+        assert moved is not None
+        assert moved.parentDomain == parent["domain_urn"]
+        noop = await _call(
+            write_mcp_client,
+            "move_domain",
+            {
+                "domain_urn": child["domain_urn"],
+                "parent_domain_urn": parent["domain_urn"],
+            },
+        )
+        assert "already" in noop["message"]
+
+        await _call(
+            write_mcp_client, "move_domain", {"domain_urn": child["domain_urn"]}
+        )
+        top_level = graph.get_aspect(child["domain_urn"], DomainPropertiesClass)
+        assert top_level is not None
+        assert top_level.parentDomain is None
+    finally:
+        for urn in reversed(created):
+            graph.hard_delete_entity(urn)
