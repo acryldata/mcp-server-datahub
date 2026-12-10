@@ -366,9 +366,10 @@ def add_assets_to_data_product(
 ) -> dict:
     """Add assets to a data product, skipping assets already in it.
 
-    If the server allows several data products per asset, assets keep their other
-    data products. Otherwise (the default on most servers) adding an asset moves it
-    out of the data product it was in; the message names any asset moved.
+    Assets keep their other data products. Otherwise (when the server keeps one
+    data product per asset: DataHub before 1.7.0, or with multiple data products
+    per asset turned off) adding an asset moves it out of the data product it was
+    in, and the message names any asset moved.
 
     Args:
         data_product_urn: The data product.

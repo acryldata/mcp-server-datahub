@@ -216,7 +216,7 @@ Create a data product in a domain, optionally nested under a parent data product
 
 `add_assets_to_data_product` / `remove_assets_from_data_product`
 
-Add assets to or remove them from a data product, skipping assets that are already (or not) in it. When the server allows an asset in only one data product, adding an asset moves it out of its previous data product, and the response says so.
+Add assets to or remove them from a data product, skipping assets that are already (or not) in it. Assets keep their other data products, except on servers that keep one data product per asset (DataHub before 1.7.0, or with `multipleDataProductsPerAsset` off): there, adding an asset moves it out of its previous data product, and the response says so.
 
 `update_description`
 
