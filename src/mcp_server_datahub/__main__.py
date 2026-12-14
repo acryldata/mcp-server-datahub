@@ -40,6 +40,21 @@ _HTTP_CLIENT_CACHE_TTL_SECONDS = 300
 _HTTP_CLIENT_CACHE_MAX_SIZE = 1024
 _HTTP_MAX_CONCURRENT_VALIDATIONS = 8
 
+DEPRECATION_DOCS_URL = (
+    "https://docs.datahub.com/docs/features/feature-guides/mcp"
+    "#self-hosted-mcp-server-usage"
+)
+DEPRECATION_MESSAGE = (
+    "mcp-server-datahub is deprecated and no longer maintained. The DataHub MCP "
+    "server is now built into DataHub Core; see " + DEPRECATION_DOCS_URL
+)
+
+
+def _warn_deprecated() -> None:
+    """Log the package deprecation notice (to stderr, so stdio stays clean)."""
+
+    logger.warning(DEPRECATION_MESSAGE)
+
 
 class _DataHubClientMiddleware(Middleware):
     """Propagate one local DataHub client into every MCP request."""
@@ -296,6 +311,7 @@ def create_http_app() -> FastMCP:
     capture_kwargs=["transport"],
 )
 def main(transport: Literal["stdio", "sse"], debug: bool) -> None:
+    _warn_deprecated()
     if debug:
         # Add LoggingMiddleware first so it wraps the complete middleware stack.
         mcp.add_middleware(LoggingMiddleware(include_payloads=True))
@@ -314,6 +330,7 @@ def main(transport: Literal["stdio", "sse"], debug: bool) -> None:
 def http_main(debug: bool) -> None:
     """Run HTTP with mandatory per-request DataHub credentials."""
 
+    _warn_deprecated()
     if debug:
         mcp.add_middleware(LoggingMiddleware(include_payloads=True))
 
