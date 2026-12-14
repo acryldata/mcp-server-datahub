@@ -1,5 +1,11 @@
 # DataHub MCP Server
 
+> [!WARNING]
+> **This repository is deprecated.** `acryldata/mcp-server-datahub` is no longer maintained.
+>
+> For self-hosted MCP server setup and usage, see the
+> [DataHub MCP Server docs](https://docs.datahub.com/docs/features/feature-guides/mcp#self-hosted-mcp-server-usage).
+
 A [Model Context Protocol](https://modelcontextprotocol.io/) server implementation for [DataHub](https://datahub.com/).
 
 ## What is DataHub?
