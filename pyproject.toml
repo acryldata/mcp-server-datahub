@@ -1,7 +1,7 @@
 [project]
 name = "mcp-server-datahub"
 dynamic = ["version"]
-description = "A Model Context Protocol (MCP) server for DataHub"
+description = "[DEPRECATED] A Model Context Protocol (MCP) server for DataHub. Use the MCP server built into DataHub Core instead."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
