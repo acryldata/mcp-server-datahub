@@ -10,7 +10,7 @@ resolution-markers = [
 
 [[package]]
 name = "acryl-datahub"
-version = "1.7.0.17"
+version = "1.9.0.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -48,9 +48,9 @@ dependencies = [
     { name = "typing-inspect" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0d/05/7fe5daab6518c4e438e7ee7a1d0fbd62526144d40f1ed9882c06374baa85/acryl_datahub-1.7.0.17.tar.gz", hash = "sha256:bf82ba81014fe7234b15f2e38d92ffd68d08b1742327262d6343e61ab7f473f4", size = 5231771, upload-time = "2026-10-23T12:41:20.271Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ab/90/17961947281a111d48a6c7e29d5087faed2686b155723d3dbf6b0bf4e004/acryl_datahub-1.9.0.4.tar.gz", hash = "sha256:e6ae24e988215410aa946e1f672785052f97873d973c1e83bba8c225b350eb0b", size = 6236999, upload-time = "2026-12-08T17:21:46.896Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3e/42/c4ebc1e6f44cda39a5862734d212cb3ed4ecc2ea96350e2c4efb689a65ec/acryl_datahub-1.7.0.17-py3-none-any.whl", hash = "sha256:b59787604fd6a68493a7976d60f86247ae798f62da2987a4b40e82d70b56b797", size = 6166140, upload-time = "2026-10-23T12:41:13.284Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/bd/d2639a76553b9ef23126822650cad2b24ad866a787e5d9213d57eeb3ac7d/acryl_datahub-1.9.0.4-py3-none-any.whl", hash = "sha256:ab233facdfc0d606930e2c58c65b34c88484265b5bba5f6ba681647553277357", size = 7284323, upload-time = "2026-12-08T17:21:42.452Z" },
 ]
 
 [[package]]
