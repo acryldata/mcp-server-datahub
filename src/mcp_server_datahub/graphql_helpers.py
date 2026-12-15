@@ -13,6 +13,7 @@ import html
 import os
 import pathlib
 import re
+import weakref
 from dataclasses import dataclass, field as dataclass_field
 from typing import (
     Any,
@@ -520,9 +521,28 @@ def _disable_cloud_fields(query: str) -> str:
     return "\n".join(processed_lines)
 
 
-# Cache successful compatibility fallbacks per graph and query. A schema error in
-# one operation does not imply that every newer field is unavailable.
-_newer_gms_fields_support_cache: dict[tuple[int, str], bool] = {}
+# Queries that only worked without their #[NEWER_GMS] fields, per graph. A schema
+# error in one operation does not imply that every newer field is unavailable.
+# Keyed on the graph object itself, not id(graph): ids are reused once an object
+# is freed, and a new graph must not inherit another server's fallbacks.
+_newer_gms_fallback_queries: "weakref.WeakKeyDictionary[DataHubGraph, set[str]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _newer_gms_fields_supported(graph: DataHubGraph, query: str) -> bool:
+    """False once ``query`` has only worked without its newer fields on ``graph``."""
+    try:
+        return query not in _newer_gms_fallback_queries.get(graph, ())
+    except TypeError:  # graph can't be weakly referenced: nothing was cached
+        return True
+
+
+def _record_newer_gms_fallback(graph: DataHubGraph, query: str) -> None:
+    try:
+        _newer_gms_fallback_queries.setdefault(graph, set()).add(query)
+    except TypeError:
+        logger.debug("Cannot cache the GraphQL fallback for this graph object")
 
 
 def _is_datahub_cloud(graph: DataHubGraph) -> bool:
@@ -569,7 +589,6 @@ def execute_graphql(
     variables: Optional[Dict[str, Any]] = None,
 ) -> Any:
     original_query = query  # Keep original for fallback
-    cache_key = (id(graph), original_query)
 
     # Detect if this is a DataHub Cloud instance
     is_cloud = _is_datahub_cloud(graph)
@@ -591,7 +610,7 @@ def execute_graphql(
         and not get_boolean_env_variable(
             "DISABLE_NEWER_GMS_FIELD_DETECTION", default=False
         )
-        and _newer_gms_fields_support_cache.get(cache_key, True)
+        and _newer_gms_fields_supported(graph, original_query)
     )
     if newer_gms_enabled_for_this_query:
         query = _enable_newer_gms_fields(query)
@@ -648,7 +667,7 @@ def execute_graphql(
                 )
                 # Only a successful fallback establishes that removing tagged
                 # fields fixed the query. Do not cache unrelated failures.
-                _newer_gms_fields_support_cache[cache_key] = False
+                _record_newer_gms_fallback(graph, original_query)
                 logger.info(
                     f"Fallback query succeeded without newer GMS fields for operation: {operation_name}"
                 )
@@ -675,7 +694,7 @@ def execute_graphql(
         logger.exception(
             f"GraphQL {operation_name or 'query'} failed: {e}\n"
             f"Cloud instance: {is_cloud}\n"
-            f"Newer GMS fields enabled: {_newer_gms_fields_support_cache.get(cache_key, 'unknown')}\n"
+            f"Newer GMS fields enabled: {newer_gms_enabled_for_this_query}\n"
             f"Variables: {variables}"
         )
         raise

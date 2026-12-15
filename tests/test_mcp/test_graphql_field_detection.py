@@ -1,5 +1,7 @@
 """Exercise schema capability detection through the real GraphQL helper."""
 
+import gc
+import weakref
 from copy import deepcopy
 from unittest.mock import Mock, PropertyMock
 
@@ -40,7 +42,9 @@ def make_graph(cloud: bool = False) -> Mock:
 @pytest.fixture(autouse=True)
 def isolate_detection(monkeypatch):
     monkeypatch.delenv("DISABLE_NEWER_GMS_FIELD_DETECTION", raising=False)
-    monkeypatch.setattr(graphql_helpers, "_newer_gms_fields_support_cache", {})
+    monkeypatch.setattr(
+        graphql_helpers, "_newer_gms_fallback_queries", weakref.WeakKeyDictionary()
+    )
 
 
 @pytest.mark.parametrize("cloud", [False, True])
@@ -201,3 +205,77 @@ def test_explicit_opt_out_is_honored_without_caching(monkeypatch, cloud):
     assert "... on Document" in active_query(
         graph.execute_graphql.call_args.kwargs["query"]
     )
+
+
+def _selects_score(query: str) -> bool:
+    return any(
+        line.split()[:1] == ["score"] for line in active_query(query).splitlines()
+    )
+
+
+def test_semantic_document_search_is_valid_on_core_first_try():
+    """Core has no SearchResult.score: asking for it forces a fallback that drops
+    every other tagged field from semantic-only hits."""
+    graph = make_graph(cloud=False)
+
+    def execute(query, **_):
+        if _selects_score(query):
+            raise Exception(
+                "Validation error (FieldUndefined@[semanticSearchAcrossEntities/"
+                "searchResults/score]) : Field 'score' in type 'SearchResult' is undefined"
+            )
+        return {"semanticSearchAcrossEntities": {"searchResults": []}}
+
+    graph.execute_graphql.side_effect = execute
+    query = (graphql_helpers.GQL_DIR / "document_semantic_search.gql").read_text()
+
+    graphql_helpers.execute_graphql(
+        graph,
+        query=query,
+        operation_name="documentSemanticSearch",
+        variables={"query": "runbook", "count": 5},
+    )
+
+    graph.execute_graphql.assert_called_once()
+    assert len(graphql_helpers._newer_gms_fallback_queries) == 0
+
+
+def test_semantic_document_search_requests_score_on_cloud():
+    graph = make_graph(cloud=True)
+    graph.execute_graphql.return_value = {"semanticSearchAcrossEntities": {}}
+    query = (graphql_helpers.GQL_DIR / "document_semantic_search.gql").read_text()
+
+    graphql_helpers.execute_graphql(
+        graph, query=query, operation_name="documentSemanticSearch"
+    )
+
+    assert _selects_score(graph.execute_graphql.call_args.kwargs["query"])
+
+
+def test_fallback_is_not_shared_by_graphs_with_the_same_id(monkeypatch):
+    """CPython reuses a freed object's id(); a new graph must not inherit the
+    old graph's fallbacks. Force the collision by making every id() equal."""
+    monkeypatch.setattr(graphql_helpers, "id", lambda _obj: 1, raising=False)
+    old_graph = make_graph()
+    old_graph.execute_graphql.side_effect = [RuntimeError("ValidationError"), {}]
+    graphql_helpers.execute_graphql(old_graph, query=QUERY)
+
+    new_graph = make_graph()
+    new_graph.execute_graphql.return_value = {}
+    graphql_helpers.execute_graphql(new_graph, query=QUERY)
+
+    new_graph.execute_graphql.assert_called_once()
+    assert "... on Document" in active_query(
+        new_graph.execute_graphql.call_args.kwargs["query"]
+    )
+
+
+def test_fallbacks_are_dropped_with_their_graph():
+    graph = make_graph()
+    graphql_helpers._record_newer_gms_fallback(graph, QUERY)
+    assert not graphql_helpers._newer_gms_fields_supported(graph, QUERY)
+
+    del graph
+    gc.collect()
+
+    assert len(graphql_helpers._newer_gms_fallback_queries) == 0
