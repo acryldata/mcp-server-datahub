@@ -5,7 +5,7 @@ description = "[DEPRECATED] A Model Context Protocol (MCP) server for DataHub. U
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "acryl-datahub>=1.7.0.6",
+    "acryl-datahub>=1.9.0.6",
     "anyio>=4.9.0",
     "asyncer>=0.0.8",
     "cachetools>=5.0.0",
