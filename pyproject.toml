@@ -6,14 +6,14 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "acryl-datahub>=1.7.0.6",
-    "anyio>=4.9.0",
-    "asyncer>=0.0.8",
-    "cachetools>=5.0.0",
+    "anyio>=4.16.0",
+    "asyncer>=0.0.20",
+    "cachetools>=8.0.5",
     "fakeredis!=2.35.0",
     "fastmcp>=3.2.0,<4",
     "jmespath>=1.0.1,<1.2.0",
     "loguru",
-    "pydantic>=2.0,<3",
+    "pydantic>=2.14.4,<3",
     "json-repair",
     "google-re2",
 ]
